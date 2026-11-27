@@ -97,6 +97,13 @@ through a mapped image are dispatched and stack walks can step over its frames. 
 first (entries in bounds, sorted and non-overlapping) and removed when the loader is destroyed. Modules
 are deduped by lower-case file name, so an import graph that reaches the same DLL twice maps it once.
 
+On native Windows x64, `RECITY_RUN_EH=1` opts `--run` into Windows image mapping for the primary
+desktop EXE when available. Windows maps an EXE without initializing its imports or running its
+entry point. `gta6rt` binds its own shims and starts the game. This gives MSVC both the frame
+unwind table and the image base for exception type metadata. The `run_tiny_game_eh` CTest checks
+a typed catch, stack cleanup and a rethrow. Bundled DLLs, console images and EXEs without a usable
+Windows view keep the private mapping; this test covers throws originating in the desktop EXE.
+
 `load()` also installs static TLS for the calling thread. `__declspec(thread)` reads `TEB->ThreadLocalStoragePointer[_tls_index]`, which is a
 different index space from the `TlsAlloc` slots, and only the OS loader can allocate a module index.
 The runtime therefore ships a minimal `gta6rt_tls_host.dll`; the loader reuses the index the OS assigns

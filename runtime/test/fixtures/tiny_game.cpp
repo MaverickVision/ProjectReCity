@@ -3,10 +3,7 @@
 //   gta6rt --run tiny_game.exe -- hello 42
 // It checks its arguments, a static initializer, the heap, a file round trip, a second thread, and the
 // xgameruntime.dll imports (answered by the shim registry: the stub DLL it links against would fail them), then
-// calls exit() with 0 when everything held. CTest sets RECITY_RUN_TLS=1 to check static TLS.
-// A C++ exception (RECITY_RUN_EH=1) needs more than the unwind tables #176 registers on MSVC:
-// _CxxThrowException finds the throwing image with RtlPcToFileHeader, which only knows modules the Windows loader
-// mapped. With MinGW (libgcc's SEH unwinder) the #176 tables are enough and the check passes.
+// CTest exercises static TLS and native C++ unwinding in their respective runs.
 #include <windows.h>
 #include <process.h>
 
@@ -82,6 +79,16 @@ bool exits_with(HANDLE thread, DWORD expected) {
                         GetExitCodeThread(thread, &code) && code == expected;
     CloseHandle(thread);
     return exited;
+}
+
+struct UnwindGuard {
+    volatile LONG& destructions;
+    ~UnwindGuard() { InterlockedIncrement(&destructions); }
+};
+
+__declspec(noinline) void throw_probe_exception(volatile LONG& destructions) {
+    UnwindGuard guard{destructions};
+    throw std::string("boom");
 }
 
 }  // namespace
@@ -161,15 +168,28 @@ int main(int argc, char** argv) {
         std::printf("tiny_game: SKIP thread_local (set RECITY_RUN_TLS=1 to enable)\n");
     }
     if (env_on("RECITY_RUN_EH")) {
+        volatile LONG destructions = 0;
         bool caught = false;
+        bool rethrown = false;
+        LONG cleanups_at_catch = 0;
         try {
-            throw std::string("boom");
+            try {
+                throw_probe_exception(destructions);
+            } catch (const std::string& e) {
+                caught = e == "boom";
+                cleanups_at_catch = destructions;
+                throw;
+            }
         } catch (const std::string& e) {
-            caught = e == "boom";
+            rethrown = e == "boom";
+        } catch (...) {
+            std::printf("tiny_game: unexpected C++ exception type\n");
         }
         check(caught, "a C++ exception is thrown and caught inside the image");
+        check(cleanups_at_catch == 1 && destructions == 1, "stack destructor ran once before the first catch");
+        check(rethrown, "bare rethrow preserved type and payload in the outer catch");
     } else {
-        std::printf("tiny_game: SKIP C++ exception (MSVC needs the image known to RtlPcToFileHeader; RECITY_RUN_EH=1)\n");
+        std::printf("tiny_game: SKIP C++ exception (RECITY_RUN_EH=1)\n");
     }
 
     std::printf("tiny_game: %s\n", g_failures ? "FAILED" : "OK");

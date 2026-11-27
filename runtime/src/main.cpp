@@ -72,7 +72,9 @@ int wmain(int argc, wchar_t** argv) {
 
     try {
         rt::Loader loader(game_dir);
-        rt::Module& main_module = loader.load(image);  // maps, binds and installs TLS; runs no image code
+        wchar_t eh[2]{};
+        const bool native_eh = run && GetEnvironmentVariableW(L"RECITY_RUN_EH", eh, 2) == 1 && eh[0] == L'1';
+        rt::Module& main_module = loader.load(image, native_eh);
         if (init) {  // --run initialises on the game entry thread.
             loader.initialise();  // TLS callbacks, then DllMain(DLL_PROCESS_ATTACH) for DLLs
             std::printf("%zu module(s) initialised\n", loader.modules().size());

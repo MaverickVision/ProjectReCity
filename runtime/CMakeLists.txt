@@ -508,6 +508,8 @@ if(BUILD_TESTING)
     set_tests_properties(run_tiny_game PROPERTIES ENVIRONMENT "RECITY_RUN_TLS=1")
     add_test(NAME run_tiny_game_exit_code COMMAND gta6rt --run $<TARGET_FILE:tiny_game> -- wrong args)
     set_tests_properties(run_tiny_game_exit_code PROPERTIES WILL_FAIL TRUE)
+    add_test(NAME run_tiny_game_eh COMMAND gta6rt --run $<TARGET_FILE:tiny_game> -- hello 42)
+    set_tests_properties(run_tiny_game_eh PROPERTIES ENVIRONMENT "RECITY_RUN_EH=1")
     # Mode flags are exclusive: two of them print the usage before anything is mapped or run.
     add_test(NAME gta6rt_rejects_two_modes COMMAND gta6rt --dry-run --run $<TARGET_FILE:tiny_game>)
     add_test(NAME gta6rt_rejects_init_and_run COMMAND gta6rt --init --run $<TARGET_FILE:tiny_game>)
