@@ -1285,6 +1285,7 @@ bool run_test(const vktest::Device& vk, const VkPhysicalDeviceProperties2& prope
     if (match) std::printf("All %zu RGBA8 pixels match native D3D12 byte for byte\n", colors.size() * width * height);
     return match;
 }
+#include "d3d12_direct_heaps.h"
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -1341,6 +1342,8 @@ int wmain(int argc, wchar_t** argv) {
         std::puts("skip: bindless descriptor features and 144 push-constant bytes are required");
         return 77;
     }
+    if (argc == 3 && std::wcscmp(argv[1], L"--direct-heaps") == 0)
+        return run_direct_heaps(vk, properties, id, argv[2]);
     if (shader_lookup) return run_shader_lookup_test(vk, properties, id, argv[2]) ? 0 : 1;
     if (indexed || quad) {
         if (!vk.robust_buffer_access2) {

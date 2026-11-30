@@ -141,7 +141,7 @@ public:
     }
     bool bind_pipeline(ID3D12PipelineState* state) {
         if (!graphics_recording() || !graphics_pipeline_binding(state, owner_, pipeline_, pipeline_root_,
-                                                                vertex_fetch_bytes_, robust_vertex_fetch_, tables_required_))
+                                                          vertex_fetch_bytes_, robust_vertex_fetch_, tables_required_, direct_heaps_))
             return false;
         pipeline_owner_ = retain(state);
         return true;
@@ -243,7 +243,7 @@ public:
         constants_.clear();
         heaps_ = {};
         heap_bindings_ = {};
-        tables_required_ = tables_set_ = 0;
+        tables_required_ = tables_set_ = direct_heaps_ = 0;
         pipeline_owner_.reset();
         vertex_buffer_ = {};
         index_buffer_ = {};
@@ -629,9 +629,18 @@ private:
                           reinterpret_cast<std::uintptr_t>(root_signature_pipeline_layout(root_.get())), pipeline_owner_,
                           viewport_, scissor_, constants_, vertices, instances, first_vertex, first_instance,
                           vertex_fetch_bytes_ ? vertex_buffer_ : recity::VertexBufferView{}, indexed};
-        if (tables_required_) {
+        if (tables_required_ || direct_heaps_) {
+            if (((direct_heaps_ & 1) && !heaps_[0]) || ((direct_heaps_ & 2) && !heaps_[1]))
+                return check_graphics(false);
             const auto& heap = heaps_[0] ? heap_bindings_[0] : heap_bindings_[1];
             draw.constants.resize(36); // s0..s31, heap_base, code_base
+            for (UINT i = 0; i < heap_bindings_.size(); ++i) {
+                if (!(direct_heaps_ & (1u << i))) continue;
+                const UINT word = i == 0 ? kDirectResourceSgpr : kDirectSamplerSgpr;
+                const auto start = heap_bindings_[i].start; // guest offset, translated relative to arena_base
+                draw.constants[word] = UINT(start);
+                draw.constants[word + 1] = UINT(start >> 32);
+            }
             draw.constants[32] = UINT(heap.arena_base);
             draw.constants[33] = UINT(heap.arena_base >> 32);
             draw.descriptor_set = reinterpret_cast<std::uintptr_t>(heap.set);
@@ -661,7 +670,7 @@ private:
     std::vector<std::uint32_t> constants_;
     std::array<std::shared_ptr<ID3D12DescriptorHeap>, 2> heaps_{};
     std::array<GraphicsDescriptorHeap, 2> heap_bindings_{};
-    UINT tables_required_ = 0, tables_set_ = 0;
+    UINT tables_required_ = 0, tables_set_ = 0, direct_heaps_ = 0;
     D3D12_PRIMITIVE_TOPOLOGY topology_ = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     recity::TargetView target_{};
     std::array<float, 6> viewport_{};

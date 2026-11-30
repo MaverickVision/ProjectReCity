@@ -1459,6 +1459,14 @@ public:
     }
 
     VkPipelineLayout layout() const { return layout_; }
+    UINT direct_heap_flags() const {
+        return ((signature_.flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) ? 1u : 0u) |
+               ((signature_.flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED) ? 2u : 0u);
+    }
+    bool reserves_heap_registers(UINT heaps) const {
+        const UINT first = (heaps & 1) ? kDirectResourceSgpr : kDirectSamplerSgpr;
+        return !heaps || packing_.provenance.size() <= first;
+    }
     UINT visible_tables(rootsig::Visibility stage) const {
         UINT mask = 0;
         for (UINT i = 0; i < signature_.params.size(); ++i) {
@@ -1559,23 +1567,33 @@ HRESULT apply_vertex_signature(D3D12_SHADER_BYTECODE code, const D3D12_INPUT_LAY
     return matched_elements == (1u << layout.NumElements) - 1 ? S_OK : E_NOTIMPL;
 }
 
-// ReCity host envelope, version 1. Guest bytecode is resolved through the offline index.
+// ReCity host envelope. Guest bytecode is resolved through the offline index.
 constexpr uint32_t kTranslatedMagic = 0x50534352; // RCSP
 struct GraphicsShaderInterface {
     bool varying = false;
     bool reads_tables = false;
+    UINT direct_heaps = 0;
 };
 HRESULT translated_words(OfflineShaderLookup& lookup, D3D12_SHADER_BYTECODE code, VkShaderStageFlagBits stage,
-                         UINT vertex_input_count, bool tables, GraphicsShaderInterface& interface_info, std::vector<uint32_t>& words) {
+                         UINT vertex_input_count, bool tables, const RootSignature& root,
+                         GraphicsShaderInterface& interface_info, std::vector<uint32_t>& words) {
     if (!code.pShaderBytecode || !code.BytecodeLength) return E_INVALIDARG;
     uint32_t header[3]{};
     std::memcpy(header, code.pShaderBytecode, (std::min)(code.BytecodeLength, sizeof(header)));
     if (header[0] == kTranslatedMagic) {
-        if (header[1] != 1) return E_NOTIMPL;
-        if (header[2] != static_cast<uint32_t>(stage) || code.BytecodeLength % 4 || code.BytecodeLength < sizeof(header) + 20)
+        if (header[1] != 1 && header[1] != 2) return E_NOTIMPL;
+        const size_t header_size = sizeof(header) + (header[1] == 2 ? sizeof(UINT) : 0);
+        if (header[2] != static_cast<uint32_t>(stage) || code.BytecodeLength % 4 || code.BytecodeLength < header_size + 20)
             return E_INVALIDARG;
-        words.resize((code.BytecodeLength - sizeof(header)) / 4);
-        std::memcpy(words.data(), static_cast<const uint8_t*>(code.pShaderBytecode) + sizeof(header), words.size() * 4);
+        const auto* bytes = static_cast<const uint8_t*>(code.pShaderBytecode);
+        if (header[1] == 2) {
+            std::memcpy(&interface_info.direct_heaps, bytes + sizeof(header), sizeof(UINT));
+            if (!interface_info.direct_heaps || (interface_info.direct_heaps & ~3u)) return E_INVALIDARG;
+            if ((interface_info.direct_heaps & ~root.direct_heap_flags()) ||
+                !root.reserves_heap_registers(interface_info.direct_heaps)) return E_NOTIMPL;
+        }
+        words.resize((code.BytecodeLength - header_size) / 4);
+        std::memcpy(words.data(), bytes + header_size, words.size() * 4);
     } else {
         HRESULT hr = lookup.resolve(stage == VK_SHADER_STAGE_VERTEX_BIT ? "vs" : "ps",
                                     code.pShaderBytecode, code.BytecodeLength, words);
@@ -1583,6 +1601,9 @@ HRESULT translated_words(OfflineShaderLookup& lookup, D3D12_SHADER_BYTECODE code
     }
     if (words[0] != 0x07230203 || words[1] < 0x10000 || words[1] > 0x10600 || !words[3] || words[4])
         return E_INVALIDARG;
+    // A physical load alone cannot distinguish a table pointer from a directly indexed heap.
+    // Do not assume an SGPR mapping for offline/guest shaders with direct indexing enabled.
+    tables = (tables && !root.direct_heap_flags()) || interface_info.direct_heaps != 0;
     // Offline validation owns SPIR-V semantics. This pass limits the host ABI to resources and
     // stage interfaces that this draw path actually supplies. Decorations precede variables.
     const bool vertex = stage == VK_SHADER_STAGE_VERTEX_BIT;
@@ -1727,6 +1748,7 @@ public:
     UINT vertex_fetch_bytes = 0;
     bool robust_vertex_fetch = false;
     UINT required_tables = 0;
+    UINT direct_heaps = 0;
 };
 
 HRESULT create_triangle_pipeline(DeviceState& state, IUnknown* owner, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d,
@@ -1780,14 +1802,14 @@ HRESULT create_triangle_pipeline(DeviceState& state, IUnknown* owner, const D3D1
     const UINT vertex_tables = root->visible_tables(rootsig::Visibility::Vertex);
     const UINT pixel_tables = root->visible_tables(rootsig::Visibility::Pixel);
     GraphicsShaderInterface vs_interface{}, ps_interface{};
-    HRESULT hr = translated_words(state.shaders, d.VS, stages[0], attribute_count, vertex_tables != 0, vs_interface, words[0]);
+    HRESULT hr = translated_words(state.shaders, d.VS, stages[0], attribute_count, vertex_tables != 0, *root, vs_interface, words[0]);
     if (FAILED(hr)) return hr;
     // Single POSITION0 already uses location zero for both indexed guest blobs and the host envelope.
     if (attribute_count == 2) {
         hr = apply_vertex_signature(d.VS, d.InputLayout, attributes);
         if (FAILED(hr)) return hr;
     }
-    hr = translated_words(state.shaders, d.PS, stages[1], 0, pixel_tables != 0, ps_interface, words[1]);
+    hr = translated_words(state.shaders, d.PS, stages[1], 0, pixel_tables != 0, *root, ps_interface, words[1]);
     if (FAILED(hr)) return hr;
     if (ps_interface.varying && !vs_interface.varying) return E_NOTIMPL;
     VkDevice dev = state.info.device;
@@ -1804,6 +1826,7 @@ HRESULT create_triangle_pipeline(DeviceState& state, IUnknown* owner, const D3D1
     // consuming stage until the translator supplies per-parameter usage, including across PSO changes.
     object->required_tables = (vs_interface.reads_tables ? vertex_tables : 0) |
                               (ps_interface.reads_tables ? pixel_tables : 0);
+    object->direct_heaps = vs_interface.direct_heaps | ps_interface.direct_heaps;
     VkPipelineShaderStageCreateInfo shader[2]{};
     VkResult result = VK_SUCCESS;
     for (size_t i = 0; i < 2; ++i) {
@@ -2118,8 +2141,11 @@ public:
             auto decoded = rootsig::parse_rts0(static_cast<const uint8_t*>(blob), size);
             if (!decoded.ok) return E_INVALIDARG;
             const auto& signature = decoded.sig;
+            const UINT direct_flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
+                                      D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
             if (signature.version == rootsig::Version::V1_2 || !signature.static_samplers.empty() ||
-                (signature.flags & ~uint32_t{D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT}) != 0)
+                (signature.flags & ~(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT | direct_flags)) ||
+                ((signature.flags & direct_flags) && !state_.info.graphics_descriptor_tables))
                 return E_NOTIMPL;
             using Visibility = rootsig::Visibility;
             struct RegisterRange { UINT type, space, first; UINT64 end; Visibility visibility; };
@@ -3554,15 +3580,16 @@ VkDescriptorSetLayout bindless_set_layout(ID3D12Device* device) {
     return set ? set->layout() : VK_NULL_HANDLE;
 }
 
-std::vector<uint32_t> translated_shader_blob(const std::vector<uint32_t>& words, VkShaderStageFlagBits stage) {
-    std::vector<uint32_t> result{kTranslatedMagic, 1, static_cast<uint32_t>(stage)};
+std::vector<uint32_t> translated_shader_blob(const std::vector<uint32_t>& words, VkShaderStageFlagBits stage, UINT direct_heaps) {
+    std::vector<uint32_t> result{kTranslatedMagic, direct_heaps ? 2u : 1u, static_cast<uint32_t>(stage)};
+    if (direct_heaps) result.push_back(direct_heaps);
     result.insert(result.end(), words.begin(), words.end());
     return result;
 }
 
 bool graphics_pipeline_binding(ID3D12PipelineState* state, IUnknown* device, VkPipeline& pipeline,
                                ID3D12RootSignature*& root, UINT& vertex_fetch_bytes, bool& robust_vertex_fetch,
-                               UINT& required_tables) {
+                               UINT& required_tables, UINT& direct_heaps) {
     auto* pso = GraphicsPipeline::from<GraphicsPipeline>(state);
     if (!pso || pso->owner != device) return false;
     pipeline = pso->pipeline;
@@ -3570,6 +3597,7 @@ bool graphics_pipeline_binding(ID3D12PipelineState* state, IUnknown* device, VkP
     vertex_fetch_bytes = pso->vertex_fetch_bytes;
     robust_vertex_fetch = pso->robust_vertex_fetch;
     required_tables = pso->required_tables;
+    direct_heaps = pso->direct_heaps;
     return true;
 }
 

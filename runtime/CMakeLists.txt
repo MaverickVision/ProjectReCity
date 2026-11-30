@@ -658,6 +658,7 @@ if(TARGET Vulkan::Headers)
         COMMENT "Translating and validating graphics draw fixtures" VERBATIM)
       target_sources(d3d12_triangle_test PRIVATE ${draw_spirv})
       add_test(NAME d3d12_triangle COMMAND d3d12_triangle_test "${triangle_vs}" "${triangle_ps}")
+      include(test/d3d12_direct_heaps.cmake)
       add_test(NAME d3d12_vertex_buffer COMMAND d3d12_triangle_test "${vertex_buffer_vs}" "${triangle_ps}" --vertex-buffer)
       # Pair native DXBC references with independently assembled RDNA2 fixtures via the production index writer.
       set(lookup_index "${triangle_dir}/spirv/lookup.tsv")
