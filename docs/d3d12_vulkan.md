@@ -446,9 +446,16 @@ Each draw snapshots the address, size and stride from `IASetVertexBuffers`. Repl
 owning device and binds its stride with `vkCmdBindVertexBuffers2`. The test switches between an upload buffer
 and a copied default-heap buffer on the same PSO. It compares both shapes to native D3D12 on the same adapter.
 
+`d3d12_indexed_draw` binds R16_UINT and R32_UINT index views with nonzero byte offsets, starts partway
+through each view and adds a signed base vertex. The command list snapshots the index view per draw.
+Replay resolves the live buffer and requested range before recording a Vulkan indexed draw.
+Indexed fetch from a strided vertex view requires enabled `robustBufferAccess2` because
+the final vertex addresses are determined by GPU index data. The test
+compares two different triangles and a zero-instance clear against native D3D12 on the same adapter.
+
 Known gaps: buffer and constant-buffer views (UAV clears read the descriptor bytes, so they do not wait on view
 creation), root descriptors and tables, static samplers, multi-attribute input layouts,
-indexed draws, graphics state beyond the subset above, typeless volume RTVs,
+primitive strips and index strip cuts, graphics state beyond the subset above, typeless volume RTVs,
 placed resources, the shared buffer arena for shader-addressed loads, depth-stencil resolves,
 1D textures and the swapchain;
 default-heap buffers are not zero-filled yet; a fence cannot be signalled to a lower value (Vulkan timelines only

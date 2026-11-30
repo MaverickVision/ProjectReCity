@@ -29,7 +29,7 @@ struct VulkanDeviceFunctions {
     X(vkDestroySemaphore) X(vkGetSemaphoreCounterValue) X(vkWaitSemaphores) X(vkSignalSemaphore)               \
     X(vkCreateImageView) X(vkDestroyImageView) X(vkCmdPipelineBarrier) X(vkCmdPipelineBarrier2)                \
     X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers2) X(vkCmdPushConstants) X(vkCmdSetViewport) X(vkCmdSetScissor) \
-    X(vkCmdDraw)                                                                                              \
+    X(vkCmdDraw) X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed)                                                  \
     X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdBeginRendering) X(vkCmdEndRendering)         \
     X(vkCmdClearAttachments) X(vkDeviceWaitIdle) X(vkCreateImage) X(vkDestroyImage)                         \
     X(vkGetImageMemoryRequirements) X(vkBindImageMemory) X(vkCreateBuffer) X(vkDestroyBuffer)                  \
@@ -68,7 +68,7 @@ class VulkanContext {
 public:
     // conditional_rendering: VK_EXT_conditional_rendering is enabled on `device` (SetPredication).
     VulkanContext(PFN_vkGetDeviceProcAddr get, VkDevice device, bool separate_depth_stencil_layouts,
-                  bool conditional_rendering = false)
+                  bool conditional_rendering = false, bool robust_buffer_access2 = false)
         : device_(device), tracker_(separate_depth_stencil_layouts) {
         loaded_ = vk.load(get, device);
         replay_.pipeline_barrier = vk.vkCmdPipelineBarrier;
@@ -81,6 +81,9 @@ public:
         replay_.set_viewport = vk.vkCmdSetViewport;
         replay_.set_scissor = vk.vkCmdSetScissor;
         replay_.draw = vk.vkCmdDraw;
+        replay_.bind_index_buffer = vk.vkCmdBindIndexBuffer;
+        replay_.draw_indexed = vk.vkCmdDrawIndexed;
+        replay_.robust_buffer_access2 = robust_buffer_access2;
         replay_.begin_rendering = vk.vkCmdBeginRendering;
         replay_.end_rendering = vk.vkCmdEndRendering;
         replay_.clear_attachments = vk.vkCmdClearAttachments;

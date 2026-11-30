@@ -43,6 +43,7 @@ constexpr std::array<Color, 4> colors{{
     {73, 91, 239, 27},
 }};
 using Frames = std::array<std::vector<Color>, colors.size()>;
+enum class DrawMode { VertexId, VertexBuffer, Indexed };
 
 constexpr char hlsl[] = R"(
 float4 vs_main(uint vertex : SV_VertexID) : SV_Position {
@@ -63,11 +64,14 @@ struct LookupShader {
     const char* profile;
 };
 
+constexpr LookupShader lookup_vertex_buffer{L"vs_vertex_buffer.dxbc", "vs_vertex_buffer", "vs_5_0"};
+constexpr LookupShader lookup_rgba{L"ps_root_triangle.dxbc", "ps_main", "ps_5_0"};
 constexpr std::array lookup_shaders{
     LookupShader{L"vs_root_triangle.dxbc", "vs_main", "vs_5_0"},
-    LookupShader{L"ps_root_triangle.dxbc", "ps_main", "ps_5_0"},
+    lookup_rgba,
     LookupShader{L"ps_lookup_bgra.dxbc", "ps_bgra", "ps_5_0"},
     LookupShader{L"triangle_ps_unknown.dxbc", "ps_unindexed", "ps_5_0"},
+    lookup_vertex_buffer,
 };
 
 struct VertexData {
@@ -87,6 +91,22 @@ constexpr VertexData vertices{
 };
 constexpr auto second_view_offset = offsetof(VertexData, second_view_guard);
 constexpr auto second_upload_offset = offsetof(VertexData, second);
+
+constexpr std::array<float, 4> guard_vertex{4, 4, 4, 4};
+// The two triangles use sparse vertices. Consecutive vertex fetches cannot form either triangle.
+constexpr std::array<std::array<float, 4>, 20> indexed_vertices{{
+    guard_vertex, guard_vertex, guard_vertex, guard_vertex, guard_vertex,
+    {4, -0.5f, 0.5f, 4}, guard_vertex, {4, 0.5f, 0.5f, 4}, guard_vertex, {4, -0.5f, -0.5f, 4},
+    guard_vertex, {4, 0.625f, 0.125f, 4}, guard_vertex, guard_vertex, {4, 0.625f, -0.625f, 4},
+    guard_vertex, {4, -0.125f, -0.625f, 4}, guard_vertex, guard_vertex, guard_vertex,
+}};
+
+// Each view skips a buffer prefix. The draw skips a further set of guard indices inside
+// the view, and the trailing indices would draw the other triangle if the count were six.
+constexpr std::array<std::uint16_t, 12> indices16{8, 8, 8, 8, 8, 8, 5, 3, 7, 9, 12, 14};
+constexpr std::array<std::uint32_t, 15> indices32{11, 11, 11, 11, 11, 11, 11, 11, 11, 17, 19, 14, 8, 10, 12};
+constexpr UINT index_view_offset16 = 4 * sizeof(indices16[0]);
+constexpr UINT index_view_offset32 = 6 * sizeof(indices32[0]);
 
 std::array<FLOAT, 4> unorm(Color color) {
     return {color[0] / 255.0f, color[1] / 255.0f, color[2] / 255.0f, color[3] / 255.0f};
@@ -177,6 +197,7 @@ bool create_proxy_device(const vktest::Device& vk, const VkPhysicalDevicePropert
     info.bindless = vk.bindless;
     info.bindless_partially_bound = vk.partially_bound;
     info.texture_compression_bc = vk.bc;
+    info.robust_buffer_access2 = vk.robust_buffer_access2;
     ComPtr<ID3D12Device> inner;
     CHECK_HR(rt::d3d12::create_vulkan_device(info, IID_PPV_ARGS(&inner)));
     CHECK_HR(rt::d3d12_xs::create_device_proxy(inner.Get(), IID_PPV_ARGS(&device)));
@@ -239,10 +260,10 @@ bool create_draw_pipeline(ID3D12Device* device, D3D12_SHADER_BYTECODE vs, D3D12_
 }
 
 bool render(ID3D12Device* device, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECODE ps, bool xbox_abi,
-            bool use_vertex_buffer, Frames& pixels) {
+            DrawMode mode, Frames& pixels) {
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pso;
-    CHECK(create_draw_pipeline(device, vs, ps, use_vertex_buffer, root, pso));
+    CHECK(create_draw_pipeline(device, vs, ps, mode != DrawMode::VertexId, root, pso));
 
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -292,20 +313,28 @@ bool render(ID3D12Device* device, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECOD
         CHECK_HR(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
             D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)));
 
+    const auto make_upload = [&](const void* data, SIZE_T size, ComPtr<ID3D12Resource>& upload) {
+        auto upload_desc = buffer;
+        upload_desc.Width = size;
+        auto upload_heap = heap;
+        upload_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        CHECK_HR(device->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &upload_desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload)));
+        void* mapped = nullptr;
+        const D3D12_RANGE no_reads{}, writes{0, size};
+        CHECK_HR(upload->Map(0, &no_reads, &mapped));
+        CHECK(mapped);
+        std::memcpy(mapped, data, size);
+        upload->Unmap(0, &writes);
+        CHECK(upload->GetGPUVirtualAddress() != 0);
+        return true;
+    };
     ComPtr<ID3D12Resource> upload_vertices, default_vertices;
     std::array<D3D12_VERTEX_BUFFER_VIEW, 2> vertex_views{};
-    if (use_vertex_buffer) {
-        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-        buffer.Width = sizeof(vertices);
-        CHECK_HR(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
-            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload_vertices)));
-        void* mapped = nullptr;
-        const D3D12_RANGE no_reads{}, writes{0, sizeof(vertices)};
-        CHECK_HR(upload_vertices->Map(0, &no_reads, &mapped));
-        CHECK(mapped);
-        std::memcpy(mapped, &vertices, sizeof(vertices));
-        upload_vertices->Unmap(0, &writes);
-
+    std::array<ComPtr<ID3D12Resource>, 2> upload_indices;
+    std::array<D3D12_INDEX_BUFFER_VIEW, 2> index_views{};
+    if (mode == DrawMode::VertexBuffer) {
+        CHECK(make_upload(&vertices, sizeof(vertices), upload_vertices));
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
         buffer.Width = second_view_offset + sizeof(vertices.second);
         CHECK_HR(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
@@ -316,6 +345,17 @@ bool render(ID3D12Device* device, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECOD
         vertex_views = {{
             {upload_address + offsetof(VertexData, first), sizeof(vertices.first), sizeof(vertices.first[0])},
             {default_address + second_view_offset, sizeof(vertices.second), sizeof(vertices.second[0])},
+        }};
+    } else if (mode == DrawMode::Indexed) {
+        CHECK(make_upload(indexed_vertices.data(), sizeof(indexed_vertices), upload_vertices));
+        CHECK(make_upload(indices16.data(), sizeof(indices16), upload_indices[0]));
+        CHECK(make_upload(indices32.data(), sizeof(indices32), upload_indices[1]));
+        vertex_views[0] = {upload_vertices->GetGPUVirtualAddress(), sizeof(indexed_vertices), sizeof(indexed_vertices[0])};
+        index_views = {{
+            {upload_indices[0]->GetGPUVirtualAddress() + index_view_offset16,
+             sizeof(indices16) - index_view_offset16, DXGI_FORMAT_R16_UINT},
+            {upload_indices[1]->GetGPUVirtualAddress() + index_view_offset32,
+             sizeof(indices32) - index_view_offset32, DXGI_FORMAT_R32_UINT},
         }};
     }
 
@@ -335,7 +375,7 @@ bool render(ID3D12Device* device, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECOD
     } event;
     CHECK(event.handle);
 
-    if (use_vertex_buffer) {
+    if (mode == DrawMode::VertexBuffer) {
         list->CopyBufferRegion(default_vertices.Get(), second_view_offset, upload_vertices.Get(),
                                second_upload_offset, sizeof(vertices.second));
         D3D12_RESOURCE_BARRIER barrier{};
@@ -355,12 +395,21 @@ bool render(ID3D12Device* device, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECOD
         list->RSSetViewports(1, &viewport);
         list->RSSetScissorRects(1, &scissor);
         list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        if (mode == DrawMode::Indexed) list->IASetVertexBuffers(0, 1, &vertex_views[0]);
     };
     const auto draw_and_copy = [&](std::size_t frame) {
         const bool second_view = frame % 2 == 1;
-        if (use_vertex_buffer) list->IASetVertexBuffers(0, 1, &vertex_views[second_view]);
+        if (mode == DrawMode::VertexBuffer) list->IASetVertexBuffers(0, 1, &vertex_views[second_view]);
         list->ClearRenderTargetView(rtv, clear.data(), 0, nullptr);
-        list->DrawInstanced(3, 1, use_vertex_buffer && second_view ? 1 : 0, 0);
+        if (mode == DrawMode::Indexed) {
+            list->IASetIndexBuffer(&index_views[second_view]);
+            // The final draw must preserve the clear because its instance count is zero.
+            const UINT instances = frame == colors.size() - 1 ? 0 : 2;
+            list->DrawIndexedInstanced(3, instances, second_view ? 3 : 2, second_view ? -3 : 2,
+                                       second_view ? 5 : 3);
+        } else {
+            list->DrawInstanced(3, 1, mode == DrawMode::VertexBuffer && second_view ? 1 : 0, 0);
+        }
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         barrier.Transition = {target.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -430,13 +479,15 @@ void print_color(FILE* stream, Color color) {
                  unsigned(color[2]), unsigned(color[3]));
 }
 
-bool check_pixels(const char* backend, const Frames& frames, bool use_vertex_buffer,
+bool check_pixels(const char* backend, const Frames& frames, DrawMode mode,
                   const std::array<Color, colors.size()>& expected_colors = colors) {
     bool ok = true;
     for (std::size_t frame = 0; frame < frames.size(); ++frame) {
         const auto& image = frames[frame];
+        CHECK(image.size() == width * height);
         const Color foreground_color = expected_colors[frame];
-        const bool second_geometry = use_vertex_buffer && frame % 2 == 1;
+        const bool second_geometry = mode != DrawMode::VertexId && frame % 2 == 1;
+        const bool draws_triangle = mode != DrawMode::Indexed || frame != frames.size() - 1;
         UINT foreground = 0, exterior = 0, mismatches = 0;
         for (UINT y = 0; y < height; ++y) {
             for (UINT x = 0; x < width; ++x) {
@@ -445,7 +496,8 @@ bool check_pixels(const char* backend, const Frames& frames, bool use_vertex_buf
                 exterior += actual == background;
                 // Screen vertices are (16,16), (48,16), (16,48) or (52,28), (52,52), (28,52).
                 // Pixel centers on the diagonal are compared byte for byte against native D3D12.
-                const bool within_axes = second_geometry ? x < 52 && y < 52 : x >= 16 && y >= 16;
+                const bool within_axes = draws_triangle &&
+                    (second_geometry ? x < 52 && y < 52 : x >= 16 && y >= 16);
                 const bool diagonal = within_axes && x + y == (second_geometry ? 79u : 63u);
                 const bool interior = within_axes && (second_geometry ? x + y > 79 : x + y < 63);
                 const Color expected = interior ? foreground_color : background;
@@ -464,7 +516,7 @@ bool check_pixels(const char* backend, const Frames& frames, bool use_vertex_buf
         std::printf(", %u background pixels ", exterior);
         print_color(stdout, background);
         std::printf(", %u coverage/color mismatches\n", mismatches);
-        ok &= mismatches == 0;
+        ok &= mismatches == 0 && exterior != 0 && (draws_triangle ? foreground != 0 : foreground == 0);
     }
     return ok;
 }
@@ -486,13 +538,14 @@ bool compare_frame(const std::vector<Color>& actual, const std::vector<Color>& e
 
 bool run_lookup_draw(ID3D12Device* native, ID3D12Device* proxy,
                      D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECODE ps, const char* label,
-                     const std::array<Color, colors.size()>& expected_colors) {
+                     const std::array<Color, colors.size()>& expected_colors,
+                     DrawMode mode = DrawMode::VertexId) {
     std::printf("Drawing %s through shader lookup and native D3D12\n", label);
     Frames reference, translated;
-    CHECK(render(native, vs, ps, false, false, reference));
-    CHECK(render(proxy, vs, ps, true, false, translated));
-    CHECK(check_pixels("D3D12", reference, false, expected_colors));
-    CHECK(check_pixels("Vulkan", translated, false, expected_colors));
+    CHECK(render(native, vs, ps, false, mode, reference));
+    CHECK(check_pixels("D3D12", reference, mode, expected_colors));
+    CHECK(render(proxy, vs, ps, true, mode, translated));
+    CHECK(check_pixels("Vulkan", translated, mode, expected_colors));
     for (std::size_t frame = 0; frame < reference.size(); ++frame)
         CHECK(compare_frame(translated[frame], reference[frame], frame, "native D3D12"));
     std::printf("%s: all %zu RGBA8 pixels match native D3D12 byte for byte\n",
@@ -500,16 +553,21 @@ bool run_lookup_draw(ID3D12Device* native, ID3D12Device* proxy,
     return true;
 }
 
+bool read_lookup_bytecode(const std::filesystem::path& directory, const LookupShader& shader,
+                          ComPtr<ID3DBlob>& blob, D3D12_SHADER_BYTECODE& bytecode) {
+    const auto path = directory / shader.filename;
+    CHECK_HR(D3DReadFileToBlob(path.c_str(), &blob));
+    bytecode = {blob->GetBufferPointer(), blob->GetBufferSize()};
+    CHECK(bytecode.BytecodeLength >= 4 && std::memcmp(bytecode.pShaderBytecode, "DXBC", 4) == 0);
+    return true;
+}
+
 bool run_shader_lookup_test(const vktest::Device& vk, const VkPhysicalDeviceProperties2& properties,
                             const VkPhysicalDeviceIDProperties& id, const std::filesystem::path& directory) {
-    std::array<ComPtr<ID3DBlob>, lookup_shaders.size()> blobs;
-    std::array<D3D12_SHADER_BYTECODE, lookup_shaders.size()> bytecodes;
-    for (std::size_t i = 0; i < blobs.size(); ++i) {
-        const auto path = directory / lookup_shaders[i].filename;
-        CHECK_HR(D3DReadFileToBlob(path.c_str(), &blobs[i]));
-        bytecodes[i] = {blobs[i]->GetBufferPointer(), blobs[i]->GetBufferSize()};
-        CHECK(bytecodes[i].BytecodeLength >= 4 && std::memcmp(bytecodes[i].pShaderBytecode, "DXBC", 4) == 0);
-    }
+    std::array<ComPtr<ID3DBlob>, 4> blobs;
+    std::array<D3D12_SHADER_BYTECODE, blobs.size()> bytecodes;
+    for (std::size_t i = 0; i < blobs.size(); ++i)
+        CHECK(read_lookup_bytecode(directory, lookup_shaders[i], blobs[i], bytecodes[i]));
     const auto& [vs, rgba, bgra, unindexed] = bytecodes;
     CHECK(unindexed.BytecodeLength == bgra.BytecodeLength);
     CHECK(std::memcmp(unindexed.pShaderBytecode, bgra.pShaderBytecode, bgra.BytecodeLength) != 0);
@@ -537,6 +595,23 @@ bool run_shader_lookup_test(const vktest::Device& vk, const VkPhysicalDeviceProp
     return true;
 }
 
+bool run_indexed_test(const vktest::Device& vk, const VkPhysicalDeviceProperties2& properties,
+                      const VkPhysicalDeviceIDProperties& id, const std::filesystem::path& directory) {
+    ComPtr<ID3DBlob> vs_blob, ps_blob;
+    D3D12_SHADER_BYTECODE vs{}, ps{};
+    CHECK(read_lookup_bytecode(directory, lookup_vertex_buffer, vs_blob, vs));
+    CHECK(read_lookup_bytecode(directory, lookup_rgba, ps_blob, ps));
+
+    ComPtr<ID3D12Device> native, proxy;
+    CHECK(create_native_device(id, native));
+    CHECK(create_proxy_device(vk, properties.properties, proxy));
+    CHECK(run_lookup_draw(native.Get(), proxy.Get(), vs, ps, "Indexed RGBA (R16_UINT and R32_UINT)",
+                          colors, DrawMode::Indexed));
+    proxy.Reset();
+    CHECK(vk.validation_errors() == 0);
+    return true;
+}
+
 bool run_test(const vktest::Device& vk, const VkPhysicalDeviceProperties2& properties,
               const VkPhysicalDeviceIDProperties& id, const wchar_t* vs_path, const wchar_t* ps_path,
               bool use_vertex_buffer) {
@@ -552,16 +627,17 @@ bool run_test(const vktest::Device& vk, const VkPhysicalDeviceProperties2& prope
     CHECK(compile_hlsl(use_vertex_buffer ? "vs_vertex_buffer" : "vs_main", "vs_5_0", native_vs));
     CHECK(compile_hlsl("ps_main", "ps_5_0", native_ps));
     const D3D12_SHADER_BYTECODE native_ps_code{native_ps->GetBufferPointer(), native_ps->GetBufferSize()};
+    const auto mode = use_vertex_buffer ? DrawMode::VertexBuffer : DrawMode::VertexId;
     Frames reference;
     CHECK(render(native.Get(), {native_vs->GetBufferPointer(), native_vs->GetBufferSize()},
-                               native_ps_code, false, use_vertex_buffer, reference));
-    CHECK(check_pixels("D3D12", reference, use_vertex_buffer));
+                               native_ps_code, false, mode, reference));
+    CHECK(check_pixels("D3D12", reference, mode));
     if (use_vertex_buffer) {
         ComPtr<ID3DBlob> vertex_id_vs;
         CHECK(compile_hlsl("vs_main", "vs_5_0", vertex_id_vs));
         Frames vertex_id_reference;
         CHECK(render(native.Get(), {vertex_id_vs->GetBufferPointer(), vertex_id_vs->GetBufferSize()},
-                                   native_ps_code, false, false, vertex_id_reference));
+                                   native_ps_code, false, DrawMode::VertexId, vertex_id_reference));
         for (std::size_t frame = 0; frame < reference.size(); frame += 2)
             CHECK(compare_frame(reference[frame], vertex_id_reference[frame], frame, "native D3D12 SV_VertexID"));
         std::puts("First vertex buffer geometry matches the native D3D12 SV_VertexID triangle byte for byte");
@@ -573,8 +649,8 @@ bool run_test(const vktest::Device& vk, const VkPhysicalDeviceProperties2& prope
     std::puts("Drawing on the Vulkan-backed Xbox D3D12 proxy");
     CHECK(render(proxy.Get(), {vs_blob.data(), vs_blob.size() * sizeof(std::uint32_t)},
                               {ps_blob.data(), ps_blob.size() * sizeof(std::uint32_t)},
-                              true, use_vertex_buffer, translated));
-    CHECK(check_pixels("Vulkan", translated, use_vertex_buffer));
+                              true, mode, translated));
+    CHECK(check_pixels("Vulkan", translated, mode));
     proxy.Reset();
     CHECK(vk.validation_errors() == 0);
 
@@ -590,11 +666,13 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 3 && std::wcscmp(argv[1], L"--emit-dxbc") == 0)
         return emit_lookup_dxbc(argv[2]) ? 0 : 1;
     const bool shader_lookup = argc == 3 && std::wcscmp(argv[1], L"--shader-lookup") == 0;
+    const bool indexed = argc == 3 && std::wcscmp(argv[1], L"--indexed") == 0;
     const bool use_vertex_buffer = argc == 4 && std::wcscmp(argv[3], L"--vertex-buffer") == 0;
     if (argc != 3 && !use_vertex_buffer) {
         std::fputs("usage: d3d12_triangle_test <translated VS.spv> <translated PS.spv> [--vertex-buffer]\n"
                    "       d3d12_triangle_test --emit-dxbc <fixture directory>\n"
-                   "       d3d12_triangle_test --shader-lookup <fixture directory>\n", stderr);
+                   "       d3d12_triangle_test --shader-lookup <fixture directory>\n"
+                   "       d3d12_triangle_test --indexed <fixture directory>\n", stderr);
         return 1;
     }
     vktest::Device vk;
@@ -615,5 +693,12 @@ int wmain(int argc, wchar_t** argv) {
         return 77;
     }
     if (shader_lookup) return run_shader_lookup_test(vk, properties, id, argv[2]) ? 0 : 1;
+    if (indexed) {
+        if (!vk.robust_buffer_access2) {
+            std::puts("skip: indexed POSITION0 fetch needs robustBufferAccess2 on this logical device");
+            return 77;
+        }
+        return run_indexed_test(vk, properties, id, argv[2]) ? 0 : 1;
+    }
     return run_test(vk, properties, id, argv[1], argv[2], use_vertex_buffer) ? 0 : 1;
 }

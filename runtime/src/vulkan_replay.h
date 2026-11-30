@@ -630,9 +630,12 @@ struct ReplayFunctions {
     PFN_vkCmdSetScissor set_scissor = nullptr;
     PFN_vkCmdDraw draw = nullptr;
     PFN_vkCmdBindVertexBuffers2 bind_vertex_buffers = nullptr;
+    PFN_vkCmdBindIndexBuffer bind_index_buffer = nullptr;
+    PFN_vkCmdDrawIndexed draw_indexed = nullptr;
     std::array<uint32_t, 2> viewport_dimensions{};
     std::array<float, 2> viewport_bounds{};
     bool separate_depth_stencil_layouts = false;  // must match the LayoutTracker, if one is used
+    bool robust_buffer_access2 = false;
 };
 
 enum class ReplayResult {
@@ -667,6 +670,8 @@ struct Prepared {
     VkDeviceSize write_offset = 0;
     VkBuffer vertex_buffer = VK_NULL_HANDLE;
     VkDeviceSize vertex_offset = 0;
+    VkBuffer index_buffer = VK_NULL_HANDLE;
+    VkDeviceSize index_offset = 0;
     uav_clear::Element element;                      // unordered-access clears: one element of the view's format
     VkClearColorValue clear_color{};                 // ... the value that writes it into the image
     std::vector<std::array<VkDeviceSize, 2>> fills;  // ... buffer byte ranges, offset and size
@@ -1289,8 +1294,18 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                 return ReplayResult::invalid_subresource;
         } else if (const auto* draw = std::get_if<GraphicsDraw>(&command)) {
             if (!vk.begin_rendering || !vk.end_rendering || !vk.image_view || !vk.bind_pipeline ||
-                !vk.push_constants || !vk.set_viewport || !vk.set_scissor || !vk.draw ||
+                !vk.push_constants || !vk.set_viewport || !vk.set_scissor ||
                 !draw->pipeline || !draw->layout) return ReplayResult::unsupported;
+            if (draw->indexed) {
+                // GPU indices can select vertices outside the declared VBV. Robustness2 yields format zeros.
+                if (draw->vertex_buffer.stride && !vk.robust_buffer_access2) return ReplayResult::unsupported;
+                if (!vk.draw_indexed || !vk.bind_index_buffer || !vk.buffer_at || !draw->indexed->within_view())
+                    return ReplayResult::unsupported;
+                const auto& view = draw->indexed->view;
+                if (!vk.buffer_at(view.address, view.size, p.index_buffer, p.index_offset))
+                    return ReplayResult::unresolved_resource;
+                if (p.index_offset % view.index_size) return ReplayResult::unsupported;
+            } else if (!vk.draw) return ReplayResult::unsupported;
             if (!bind(draw->target.resource)) return ReplayResult::unresolved_resource;
             if (draw->vertex_buffer.address) {
                 if (!vk.buffer_at || !vk.bind_vertex_buffers) return ReplayResult::unsupported;
@@ -1636,7 +1651,15 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                     vk.push_constants(command_buffer, reinterpret_cast<VkPipelineLayout>(draw->layout),
                                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                       std::uint32_t(draw->constants.size() * 4), draw->constants.data());
-                vk.draw(command_buffer, draw->vertices, draw->instances, draw->first_vertex, draw->first_instance);
+                if (draw->indexed) {
+                    const auto& indexed = *draw->indexed;
+                    const auto type = indexed.view.index_size == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+                    vk.bind_index_buffer(command_buffer, p.index_buffer, p.index_offset, type);
+                    vk.draw_indexed(command_buffer, indexed.count, draw->instances, indexed.first_index,
+                                    indexed.base_vertex, draw->first_instance);
+                } else {
+                    vk.draw(command_buffer, draw->vertices, draw->instances, draw->first_vertex, draw->first_instance);
+                }
                 vk.end_rendering(command_buffer);
             });
         } else if (const auto* color_clear = std::get_if<ClearRenderTarget>(&command)) {

@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <source_location>
 #include <string>
@@ -106,7 +107,8 @@ public:
         check_graphics(bind_pipeline(state));
     }
     bool bind_pipeline(ID3D12PipelineState* state) {
-        if (!graphics_recording() || !graphics_pipeline_binding(state, owner_, pipeline_, pipeline_root_, vertex_fetch_bytes_))
+        if (!graphics_recording() || !graphics_pipeline_binding(state, owner_, pipeline_, pipeline_root_,
+                                                                vertex_fetch_bytes_, robust_vertex_fetch_))
             return false;
         pipeline_owner_ = retain(state);
         return true;
@@ -150,24 +152,29 @@ public:
         vertex_buffer_ = views ? recity::VertexBufferView{views->BufferLocation, views->SizeInBytes, views->StrideInBytes}
                                : recity::VertexBufferView{};
     }
+    void STDMETHODCALLTYPE IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW* view) override {
+        d3d12_trace::record("ID3D12GraphicsCommandList::IASetIndexBuffer");
+        if (!graphics_recording()) return check_graphics(false);
+        if (!view) {
+            index_buffer_ = {};
+            return;
+        }
+        UINT index_size;
+        switch (view->Format) {
+        case DXGI_FORMAT_R16_UINT: index_size = 2; break;
+        case DXGI_FORMAT_R32_UINT: index_size = 4; break;
+        default: return check_graphics(false);
+        }
+        index_buffer_ = {view->BufferLocation, view->SizeInBytes, index_size};
+    }
     void STDMETHODCALLTYPE DrawInstanced(UINT vertices, UINT instances, UINT first_vertex, UINT first_instance) override {
         d3d12_trace::record("ID3D12GraphicsCommandList::DrawInstanced");
-        if (!graphics_recording() || !pipeline_owner_ || !root_ || root_.get() != pipeline_root_ ||
-            topology_ != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST || !target_.resource || !viewport_set_ || !scissor_set_)
-            return check_graphics(false);
-        if (!vertices || !instances) return;
-        if (vertex_fetch_bytes_) {
-            const auto& view = vertex_buffer_;
-            const std::uint64_t last_vertex = std::uint64_t(first_vertex) + vertices - 1;
-            if (!view.address || view.address % 4 || view.stride % 4 || view.stride > 2048 ||
-                (view.stride && view.stride < vertex_fetch_bytes_) || view.size < vertex_fetch_bytes_ ||
-                last_vertex * view.stride > view.size - vertex_fetch_bytes_)
-                return check_graphics(false);
-        }
-        check_graphics(list_.draw({target_, reinterpret_cast<std::uintptr_t>(pipeline_),
-                          reinterpret_cast<std::uintptr_t>(root_signature_pipeline_layout(root_.get())), pipeline_owner_,
-                          viewport_, scissor_, constants_, vertices, instances, first_vertex, first_instance,
-                          vertex_fetch_bytes_ ? vertex_buffer_ : recity::VertexBufferView{}}));
+        record_draw(vertices, instances, first_vertex, first_instance, std::nullopt);
+    }
+    void STDMETHODCALLTYPE DrawIndexedInstanced(UINT count, UINT instances, UINT first_index, INT base_vertex,
+                                               UINT first_instance) override {
+        d3d12_trace::record("ID3D12GraphicsCommandList::DrawIndexedInstanced");
+        record_draw(0, instances, 0, first_instance, recity::IndexedDraw{index_buffer_, count, first_index, base_vertex});
     }
 
     const recity::CommandList& commands() const { return list_; }
@@ -203,7 +210,9 @@ public:
         constants_.clear();
         pipeline_owner_.reset();
         vertex_buffer_ = {};
+        index_buffer_ = {};
         vertex_fetch_bytes_ = 0;
+        robust_vertex_fetch_ = false;
         pipeline_root_ = nullptr;
         pipeline_ = VK_NULL_HANDLE;
         viewport_set_ = scissor_set_ = false;
@@ -558,6 +567,32 @@ private:
         return std::shared_ptr<T>(object, [](T* p) { p->Release(); });
     }
     bool graphics_recording() const { return !list_.closed() && type_ == D3D12_COMMAND_LIST_TYPE_DIRECT; }
+
+    void record_draw(UINT vertices, UINT instances, UINT first_vertex, UINT first_instance,
+                     std::optional<recity::IndexedDraw> indexed) {
+        if (!graphics_recording() || !pipeline_owner_ || !root_ || root_.get() != pipeline_root_ ||
+            topology_ != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST || !target_.resource || !viewport_set_ || !scissor_set_)
+            return check_graphics(false);
+        if (!instances || !(indexed ? indexed->count : vertices)) return;
+        if (indexed && !indexed->within_view()) return check_graphics(false);
+        if (vertex_fetch_bytes_) {
+            const auto& view = vertex_buffer_;
+            if (!view.address || view.address % 4 || view.stride % 4 || view.stride > 2048 ||
+                (view.stride && view.stride < vertex_fetch_bytes_) || view.size < vertex_fetch_bytes_)
+                return check_graphics(false);
+            // GPU-written indices can reach outside the bounded vertex view. With a zero stride
+            // every index fetches the same checked element.
+            if (indexed && view.stride && !robust_vertex_fetch_) return check_graphics(false);
+            if (!indexed) {
+                const std::uint64_t last = std::uint64_t(first_vertex) + vertices - 1;
+                if (last * view.stride > view.size - vertex_fetch_bytes_) return check_graphics(false);
+            }
+        }
+        check_graphics(list_.draw({target_, reinterpret_cast<std::uintptr_t>(pipeline_),
+                          reinterpret_cast<std::uintptr_t>(root_signature_pipeline_layout(root_.get())), pipeline_owner_,
+                          viewport_, scissor_, constants_, vertices, instances, first_vertex, first_instance,
+                          vertex_fetch_bytes_ ? vertex_buffer_ : recity::VertexBufferView{}, indexed}));
+    }
     void set_constants(UINT index, UINT count, const void* values, UINT offset) {
         UINT first = 0, size = 0;
         if (!graphics_recording() || !graphics_root_constant_range(root_.get(), index, first, size) ||
@@ -574,7 +609,9 @@ private:
     ID3D12RootSignature* pipeline_root_ = nullptr;  // retained by the pipeline
     VkPipeline pipeline_ = VK_NULL_HANDLE;
     recity::VertexBufferView vertex_buffer_{};
+    recity::IndexBufferView index_buffer_{};
     UINT vertex_fetch_bytes_ = 0;
+    bool robust_vertex_fetch_ = false;
     std::vector<std::uint32_t> constants_;
     D3D12_PRIMITIVE_TOPOLOGY topology_ = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     recity::TargetView target_{};

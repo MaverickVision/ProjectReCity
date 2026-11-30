@@ -15,6 +15,7 @@
 #include "../src/root_signature.h"
 #include "../src/vulkan_bindless.h"
 #include "../src/vulkan_memory.h"
+#include "../src/vulkan_robustness.h"
 #include "../src/resource_tiling.h"
 
 #include <algorithm>
@@ -1472,6 +1473,7 @@ public:
     IUnknown* owner;
     VkPipeline pipeline = VK_NULL_HANDLE;
     UINT vertex_fetch_bytes = 0;
+    bool robust_vertex_fetch = false;
 };
 
 HRESULT create_triangle_pipeline(DeviceState& state, IUnknown* owner, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d,
@@ -1540,6 +1542,7 @@ HRESULT create_triangle_pipeline(DeviceState& state, IUnknown* owner, const D3D1
             input.pVertexBindingDescriptions = &binding;
             input.pVertexAttributeDescriptions = &attribute;
             object->vertex_fetch_bytes = attribute.offset + 8;
+            object->robust_vertex_fetch = state.info.robust_buffer_access2;
         }
         VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
         assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -1638,7 +1641,7 @@ public:
 
         state_.context = std::make_unique<recity::VulkanContext>(get_device, info.device,
                                                                   info.separate_depth_stencil_layouts,
-                                                                  info.conditional_rendering);
+                                                                  info.conditional_rendering, info.robust_buffer_access2);
         state_.context->set_viewport_limits(properties.limits);
         if (info.host_image_copy) load_host_image_copy(get_device);
         if (info.bindless && state_.context->loaded() && !create_bindless(get_device))
@@ -3252,12 +3255,13 @@ std::vector<uint32_t> translated_shader_blob(const std::vector<uint32_t>& words,
 }
 
 bool graphics_pipeline_binding(ID3D12PipelineState* state, IUnknown* device, VkPipeline& pipeline,
-                               ID3D12RootSignature*& root, UINT& vertex_fetch_bytes) {
+                               ID3D12RootSignature*& root, UINT& vertex_fetch_bytes, bool& robust_vertex_fetch) {
     auto* pso = GraphicsPipeline::from<GraphicsPipeline>(state);
     if (!pso || pso->owner != device) return false;
     pipeline = pso->pipeline;
     root = pso->root_;
     vertex_fetch_bytes = pso->vertex_fetch_bytes;
+    robust_vertex_fetch = pso->robust_vertex_fetch;
     return true;
 }
 
@@ -3321,6 +3325,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out) {
 #define RECITY_INSTANCE(name) const auto name = reinterpret_cast<PFN_##name>(get(owned.instance, #name))
     RECITY_INSTANCE(vkEnumeratePhysicalDevices);
     RECITY_INSTANCE(vkGetPhysicalDeviceProperties);
+    RECITY_INSTANCE(vkGetPhysicalDeviceProperties2);
     RECITY_INSTANCE(vkGetPhysicalDeviceQueueFamilyProperties);
     RECITY_INSTANCE(vkGetPhysicalDeviceFeatures2);
     RECITY_INSTANCE(vkEnumerateDeviceExtensionProperties);
@@ -3475,6 +3480,9 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out) {
     device_info.pQueueCreateInfos = &queue_info;
     device_info.pEnabledFeatures = &enable;
     std::vector<const char*> device_extensions;
+    VkPhysicalDeviceRobustness2FeaturesEXT robust{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+    info.robust_buffer_access2 = recity::enable_robust_buffer_access2(info.physical, vkGetPhysicalDeviceFeatures2,
+        vkGetPhysicalDeviceProperties2, extensions, info.bindless, robust, enable, enable13, device_extensions);
     if (info.image_view_min_lod) device_extensions.push_back(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
     if (info.conditional_rendering) device_extensions.push_back(conditional_extension);
     if (info.host_image_copy) device_extensions.push_back(host_image_copy_name);

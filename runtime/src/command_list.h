@@ -352,6 +352,22 @@ struct VertexBufferView {
     std::uint32_t size = 0, stride = 0;
 };
 
+struct IndexBufferView {
+    std::uint64_t address = 0;
+    std::uint32_t size = 0, index_size = 0; // bytes per unsigned index (2 or 4)
+};
+
+struct IndexedDraw {
+    IndexBufferView view;
+    std::uint32_t count, first_index;
+    std::int32_t base_vertex;
+
+    bool within_view() const {
+        return (view.index_size == 2 || view.index_size == 4) && view.address && view.address % view.index_size == 0 &&
+               std::uint64_t(first_index) + count <= view.size / view.index_size;
+    }
+};
+
 struct GraphicsDraw {
     TargetView target{};
     std::uintptr_t pipeline = 0, layout = 0;
@@ -361,6 +377,7 @@ struct GraphicsDraw {
     std::vector<std::uint32_t> constants;
     std::uint32_t vertices = 0, instances = 0, first_vertex = 0, first_instance = 0;
     VertexBufferView vertex_buffer{};
+    std::optional<IndexedDraw> indexed{};
 };
 
 struct ClearRenderTarget {

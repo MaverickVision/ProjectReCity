@@ -656,16 +656,18 @@ if(TARGET Vulkan::Headers)
       set(lookup_index "${triangle_dir}/spirv/lookup.tsv")
       add_custom_command(OUTPUT "${lookup_index}"
         BYPRODUCTS "${lookup_dxbc}/index.json" "${lookup_dxbc}/vs_root_triangle.dxbc" "${lookup_dxbc}/ps_root_triangle.dxbc"
-                   "${lookup_dxbc}/ps_lookup_bgra.dxbc" "${lookup_dxbc}/triangle_ps_unknown.dxbc"
+                   "${lookup_dxbc}/ps_lookup_bgra.dxbc" "${lookup_dxbc}/triangle_ps_unknown.dxbc" "${lookup_dxbc}/vs_vertex_buffer.dxbc"
         COMMAND d3d12_triangle_test --emit-dxbc "${lookup_dxbc}"
         COMMAND Python3::Interpreter -I "${tool_dir}/shader_lookup.py" "${lookup_dxbc}" "${triangle_dir}/spirv"
         DEPENDS d3d12_triangle_test "${tool_dir}/shader_lookup.py" "${tool_dir}/fssm_unpack.py"
-                "${triangle_vs}" "${triangle_ps}" "${bgra_ps}"
+                "${triangle_vs}" "${triangle_ps}" "${bgra_ps}" "${vertex_buffer_vs}"
         COMMENT "Indexing original PSO shader bytecode for the triangle lookup test" VERBATIM)
       add_custom_target(d3d12_shader_lookup_fixture ALL DEPENDS "${lookup_index}")
       add_test(NAME d3d12_shader_lookup COMMAND d3d12_triangle_test --shader-lookup "${lookup_dxbc}")
-      set_tests_properties(d3d12_shader_lookup PROPERTIES ENVIRONMENT "RECITY_SHADER_INDEX=${lookup_index}")
-      set_tests_properties(d3d12_triangle d3d12_vertex_buffer d3d12_shader_lookup PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+      add_test(NAME d3d12_indexed_draw COMMAND d3d12_triangle_test --indexed "${lookup_dxbc}")
+      set_tests_properties(d3d12_shader_lookup d3d12_indexed_draw PROPERTIES ENVIRONMENT "RECITY_SHADER_INDEX=${lookup_index}")
+      set_tests_properties(d3d12_triangle d3d12_vertex_buffer d3d12_shader_lookup d3d12_indexed_draw
+                           PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     else()
       message(STATUS "d3d12_triangle pixel test needs llvm-mc with AMDGPU, spirv-as and spirv-val")
     endif()
