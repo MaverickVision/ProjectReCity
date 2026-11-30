@@ -495,6 +495,15 @@ public:
         entries_[id] = std::move(entry);
     }
 
+    // A submission works on copies of the resources it references. Publish them only after vkQueueSubmit succeeds.
+    void copy_resource_from(const LayoutTracker& source, ResourceId id) {
+        if (entries_.contains(id)) return;
+        if (const auto it = source.entries_.find(id); it != source.entries_.end()) entries_.emplace(id, it->second);
+    }
+    void commit_to(LayoutTracker& target) {
+        for (auto& [id, entry] : entries_) target.entries_.at(id) = std::move(entry);
+    }
+
     void forget(ResourceId id) { entries_.erase(id); }
     bool tracked(ResourceId id) const { return entries_.count(id) != 0; }
 
@@ -615,6 +624,13 @@ struct ReplayFunctions {
     std::function<VkImageView(const ResourceBinding&, const VkImageSubresourceRange&)> image_view;
     // Returns the query heap with that ID, or nullptr; it stays valid while the lists that use it run.
     std::function<QueryPool*(QueryHeapId)> query_pool;
+    PFN_vkCmdBindPipeline bind_pipeline = nullptr;
+    PFN_vkCmdPushConstants push_constants = nullptr;
+    PFN_vkCmdSetViewport set_viewport = nullptr;
+    PFN_vkCmdSetScissor set_scissor = nullptr;
+    PFN_vkCmdDraw draw = nullptr;
+    std::array<uint32_t, 2> viewport_dimensions{};
+    std::array<float, 2> viewport_bounds{};
     bool separate_depth_stencil_layouts = false;  // must match the LayoutTracker, if one is used
 };
 
@@ -1268,6 +1284,28 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
             if (!bind(texture->resource)) return ReplayResult::unresolved_resource;
             if (!p.binding.image || !barrier_range(p.binding, texture->range, p.range))
                 return ReplayResult::invalid_subresource;
+        } else if (const auto* draw = std::get_if<GraphicsDraw>(&command)) {
+            if (!vk.begin_rendering || !vk.end_rendering || !vk.image_view || !vk.bind_pipeline ||
+                !vk.push_constants || !vk.set_viewport || !vk.set_scissor || !vk.draw ||
+                !draw->pipeline || !draw->layout) return ReplayResult::unsupported;
+            if (!bind(draw->target.resource)) return ReplayResult::unresolved_resource;
+            const auto& v = draw->viewport;
+            if (v[2] && v[3] &&
+                (double(v[2]) > vk.viewport_dimensions[0] || double(v[3]) > vk.viewport_dimensions[1] ||
+                 v[0] < vk.viewport_bounds[0] || v[1] < vk.viewport_bounds[0] ||
+                 double(v[0]) + v[2] > vk.viewport_bounds[1] || double(v[1]) + v[3] > vk.viewport_bounds[1]))
+                return ReplayResult::unsupported;
+            if (!p.binding.image || !p.binding.color_attachment || p.binding.samples != 1 ||
+                p.binding.volume || draw->target.layer_count != 1 ||
+                detail::color_view_format(p.binding, draw->target) != VK_FORMAT_R8G8B8A8_UNORM ||
+                !detail::view_range(p.binding, draw->target, VK_IMAGE_ASPECT_COLOR_BIT, p.range))
+                return ReplayResult::unsupported;
+            ResourceBinding view = p.binding;
+            view.format = VK_FORMAT_R8G8B8A8_UNORM;
+            p.view = vk.image_view(view, p.range);
+            if (!p.view) return ReplayResult::unsupported;
+            p.rects = detail::clip(std::span<const Rect>(&draw->scissor, 1),
+                                   detail::mip_extent(p.binding, draw->target.mip), 1);
         } else if (const auto* color_clear = std::get_if<ClearRenderTarget>(&command)) {
             if (!bind(color_clear->target.resource)) return ReplayResult::unresolved_resource;
             if (!p.binding.image || p.binding.aspects != VK_IMAGE_ASPECT_COLOR_BIT) return ReplayResult::invalid_clear;
@@ -1465,7 +1503,8 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
         const ResourceId id = std::visit(
             [](const auto& c) -> ResourceId {
                 using T = std::decay_t<decltype(c)>;
-                if constexpr (std::is_same_v<T, ClearRenderTarget> || std::is_same_v<T, ClearDepthStencil>)
+                if constexpr (std::is_same_v<T, ClearRenderTarget> || std::is_same_v<T, ClearDepthStencil> ||
+                              std::is_same_v<T, GraphicsDraw>)
                     return c.target.resource;
                 else if constexpr (std::is_same_v<T, ClearUnorderedAccess>)
                     return c.view.resource;
@@ -1555,6 +1594,37 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             dependency.pImageMemoryBarriers = barriers.data();
             vk.pipeline_barrier2(command_buffer, &dependency);
             if (tracker) tracker->set(id, range, new_layout);
+        } else if (const auto* draw = std::get_if<GraphicsDraw>(&command)) {
+            if (p.rects.empty() || draw->viewport[2] == 0 || draw->viewport[3] == 0) continue;
+            const VulkanAccess state = vulkan_access(d3d12_state::render_target, false);
+            const auto layout = image_layout(p.binding, state.layout);
+            auto pieces = detail::current(tracker, id, p.range, layout);
+            detail::initialize(vk, command_buffer, p.binding, id, pieces, layout, tracker);
+            detail::round_trip(vk, command_buffer, p.binding, pieces, layout, state, state.access, state.stages, [&] {
+                VkRenderingAttachmentInfo attachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                attachment.imageView = p.view;
+                attachment.imageLayout = layout;
+                attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
+                info.renderArea.extent = detail::mip_extent(p.binding, draw->target.mip);
+                info.layerCount = 1;
+                info.colorAttachmentCount = 1;
+                info.pColorAttachments = &attachment;
+                vk.begin_rendering(command_buffer, &info);
+                vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                 reinterpret_cast<VkPipeline>(draw->pipeline));
+                const auto& v = draw->viewport;
+                const VkViewport viewport{v[0], v[1] + v[3], v[2], -v[3], v[4], v[5]};
+                vk.set_viewport(command_buffer, 0, 1, &viewport);
+                vk.set_scissor(command_buffer, 0, 1, &p.rects.front().rect);
+                if (!draw->constants.empty())
+                    vk.push_constants(command_buffer, reinterpret_cast<VkPipelineLayout>(draw->layout),
+                                      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                                      std::uint32_t(draw->constants.size() * 4), draw->constants.data());
+                vk.draw(command_buffer, draw->vertices, draw->instances, draw->first_vertex, draw->first_instance);
+                vk.end_rendering(command_buffer);
+            });
         } else if (const auto* color_clear = std::get_if<ClearRenderTarget>(&command)) {
             if (p.skip) continue;
             const VulkanAccess state = vulkan_access(d3d12_state::render_target, false);

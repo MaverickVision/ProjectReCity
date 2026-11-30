@@ -572,7 +572,7 @@ if(TARGET Vulkan::Headers)
       OUTPUT ${RECITY_STUBS}
       COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/../tools/gen_d3d12_stubs.py --out ${RECITY_STUBS}
               ID3D12GraphicsCommandList8 ID3D12CommandQueue ID3D12CommandAllocator ID3D12Fence1
-              ID3D12Device11 ID3D12DescriptorHeap ID3D12Resource ID3D12QueryHeap ID3D12RootSignature
+              ID3D12Device11 ID3D12DescriptorHeap ID3D12Resource ID3D12QueryHeap ID3D12RootSignature ID3D12PipelineState
       DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../tools/gen_d3d12_stubs.py
       COMMENT "Generating D3D12 COM stubs"
       VERBATIM)
@@ -611,6 +611,47 @@ if(TARGET Vulkan::Headers)
     target_compile_options(d3d12_root_constants_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_root_constants COMMAND d3d12_root_constants_test)
     set_tests_properties(d3d12_root_constants PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(d3d12_triangle_test test/d3d12_triangle_test.cpp)
+    target_link_libraries(d3d12_triangle_test PRIVATE gta6rt_d3d12_com d3d12 dxgi d3dcompiler)
+    target_compile_definitions(d3d12_triangle_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(d3d12_triangle_test PRIVATE /W4 /permissive- /utf-8)
+    # The fixtures go through the same RDNA2 translator and validator as the other handwritten shaders.
+    # Some Windows LLVM packages omit AMDGPU. Keep those installations usable for the other tests.
+    find_program(RECITY_SPIRV_AS spirv-as HINTS "$ENV{VULKAN_SDK}/Bin")
+    find_program(RECITY_SPIRV_VAL spirv-val HINTS "$ENV{VULKAN_SDK}/Bin")
+    set(triangle_mc "$ENV{LLVM_MC}")  # build.py also supports a WSL command line here
+    if(NOT triangle_mc)
+      find_program(RECITY_LLVM_MC llvm-mc)
+      if(RECITY_LLVM_MC)
+        execute_process(COMMAND "${RECITY_LLVM_MC}" --version OUTPUT_VARIABLE llvm_mc_targets)
+        if(llvm_mc_targets MATCHES "amdgcn")
+          set(triangle_mc "${RECITY_LLVM_MC}")
+        endif()
+      endif()
+    endif()
+    if(triangle_mc AND RECITY_SPIRV_AS AND RECITY_SPIRV_VAL)
+      set(triangle_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/root_triangle")
+      set(triangle_vs "${triangle_dir}/spirv/vs_root_triangle.spv")
+      set(triangle_ps "${triangle_dir}/spirv/ps_root_triangle.spv")
+      set(shader_dir "${CMAKE_CURRENT_SOURCE_DIR}/test/shaders")
+      set(tool_dir "${CMAKE_CURRENT_SOURCE_DIR}/../tools")
+      get_filename_component(as_dir "${RECITY_SPIRV_AS}" DIRECTORY)
+      get_filename_component(val_dir "${RECITY_SPIRV_VAL}" DIRECTORY)
+      add_custom_command(OUTPUT "${triangle_vs}" "${triangle_ps}"
+        COMMAND "${CMAKE_COMMAND}" -E env "LLVM_MC=${triangle_mc}" "PATH=${as_dir};${val_dir};$ENV{PATH}"
+                "$<TARGET_FILE:Python3::Interpreter>" -I "${shader_dir}/build.py" "${triangle_dir}"
+                vs_root_triangle ps_root_triangle
+        DEPENDS "${shader_dir}/vs_root_triangle.asm" "${shader_dir}/ps_root_triangle.asm"
+                "${shader_dir}/build.py" "${shader_dir}/compute_fixture.py" "${tool_dir}/mc_command.py"
+                "${tool_dir}/rdna2spirv.py" "${tool_dir}/shader_ir.py" "${tool_dir}/spirv_stubs.py"
+        COMMENT "Translating and validating root-constant triangle shaders" VERBATIM)
+      target_sources(d3d12_triangle_test PRIVATE "${triangle_vs}" "${triangle_ps}")
+      add_test(NAME d3d12_triangle COMMAND d3d12_triangle_test "${triangle_vs}" "${triangle_ps}")
+      set_tests_properties(d3d12_triangle PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    else()
+      message(STATUS "d3d12_triangle pixel test needs llvm-mc with AMDGPU, spirv-as and spirv-val")
+    endif()
 
     # ClearUnorderedAccessViewUint/Float on buffers and textures, read back through D3D12.
     add_executable(d3d12_uav_clear_test test/d3d12_uav_clear_test.cpp)

@@ -1317,6 +1317,19 @@ public:
     }
 
     VkPipelineLayout layout() const { return layout_; }
+    bool belongs_to(DeviceState& device) const { return &device_ == &device; }
+    bool constants(UINT param, UINT& first, UINT& count) const {
+        if (param >= signature_.params.size() || signature_.params[param].type != rootsig::ParamType::Constants)
+            return false;
+        for (UINT i = 0; i < packing_.provenance.size(); ++i) {
+            if (packing_.provenance[i].param_index == param) {
+                first = i;
+                count = signature_.params[param].num_values;
+                return true;
+            }
+        }
+        return false;
+    }
 
 private:
     DeviceState& device_;
@@ -1324,6 +1337,183 @@ private:
     rootsig::PackResult packing_;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
 };
+
+// ReCity host envelope, version 1. Ordinary D3D/Xbox shader containers need a separate lookup.
+constexpr uint32_t kTranslatedMagic = 0x50534352; // RCSP
+HRESULT translated_words(D3D12_SHADER_BYTECODE code, VkShaderStageFlagBits stage, std::vector<uint32_t>& words) {
+    if (!code.pShaderBytecode || !code.BytecodeLength) return E_INVALIDARG;
+    uint32_t header[3];
+    if (code.BytecodeLength < sizeof(header)) return E_NOTIMPL;
+    std::memcpy(header, code.pShaderBytecode, sizeof(header));
+    if (header[0] != kTranslatedMagic || header[1] != 1) return E_NOTIMPL;
+    if (header[2] != stage || code.BytecodeLength % 4 || code.BytecodeLength < sizeof(header) + 20)
+        return E_INVALIDARG;
+    words.resize((code.BytecodeLength - sizeof(header)) / 4);
+    std::memcpy(words.data(), static_cast<const uint8_t*>(code.pShaderBytecode) + sizeof(header), words.size() * 4);
+    if (words[0] != 0x07230203 || words[1] < 0x10000 || words[1] > 0x10600 || !words[3] || words[4])
+        return E_INVALIDARG;
+    // Offline validation owns SPIR-V semantics. This pass limits the host ABI to resources and
+    // stage interfaces that this draw path actually supplies. Decorations precede variables.
+    const bool vertex = stage == VK_SHADER_STAGE_VERTEX_BIT;
+    bool entry = false, has_output = false;
+    std::set<uint32_t> supported_inputs, supported_outputs;
+    for (size_t i = 5; i < words.size();) {
+        uint32_t n = words[i] >> 16;
+        if (!n || n > words.size() - i) return E_INVALIDARG;
+        const uint32_t opcode = words[i] & 0xffff;
+        if (opcode == 17) { // OpCapability Shader only
+            if (n != 2) return E_INVALIDARG;
+            if (words[i + 1] != 1) return E_NOTIMPL;
+        } else if (opcode == 10) { // OpExtension
+            return E_NOTIMPL;
+        } else if (opcode == 71) { // OpDecorate
+            if (n < 3) return E_INVALIDARG;
+            const uint32_t target = words[i + 1], decoration = words[i + 2];
+            if (decoration == 33 || decoration == 34) return E_NOTIMPL; // Binding / DescriptorSet
+            if (decoration == 11 || decoration == 30) { // BuiltIn / Location
+                if (n != 4) return E_INVALIDARG;
+                const uint32_t value = words[i + 3];
+                if (vertex && decoration == 11 && (value == 42 || value == 43)) // VertexIndex / InstanceIndex
+                    supported_inputs.insert(target);
+                else if ((vertex && decoration == 11 && value == 0) || // Position
+                         (!vertex && decoration == 30 && value == 0)) // SV_Target0
+                    supported_outputs.insert(target);
+                else return E_NOTIMPL;
+            }
+        } else if (opcode == 59) { // OpVariable
+            if (n < 4) return E_INVALIDARG;
+            const uint32_t id = words[i + 2], storage = words[i + 3];
+            if (storage == 1) { // Input
+                if (!supported_inputs.count(id)) return E_NOTIMPL;
+            } else if (storage == 3) { // Output
+                if (!supported_outputs.count(id) || has_output) return E_NOTIMPL;
+                has_output = true;
+            } else if (storage != 6 && storage != 7 && storage != 9) {
+                return E_NOTIMPL; // Only Private, Function and PushConstant require no bound descriptor.
+            }
+        } else if (opcode == 15) { // OpEntryPoint
+            if (entry || n < 5 || words[i + 1] != (stage == VK_SHADER_STAGE_VERTEX_BIT ? 0u : 4u) ||
+                std::memcmp(&words[i + 3], "main", 5) != 0) return E_INVALIDARG;
+            entry = true;
+        }
+        i += n;
+    }
+    return !entry ? E_INVALIDARG : has_output ? S_OK : E_NOTIMPL;
+}
+
+class GraphicsPipeline final
+    : public Child<GraphicsPipeline, ID3D12PipelineStateStubs, ID3D12Object, ID3D12DeviceChild,
+                   ID3D12Pageable, ID3D12PipelineState> {
+public:
+    static constexpr GUID kTag{0x882e93ca, 0x723d, 0x42de, {0x81, 0x99, 0xd2, 0x68, 0xab, 0xf1, 0xca, 0x10}};
+    GraphicsPipeline(VkDevice device, PFN_vkDestroyPipeline destroy, RootSignature* root, IUnknown* identity)
+        : device_(device), destroy_(destroy), root_(root), owner(identity) {
+        root_->AddRef();
+        attach_device(identity);
+    }
+    ~GraphicsPipeline() override {
+        if (pipeline) destroy_(device_, pipeline, nullptr);
+        root_->Release();
+    }
+    VkDevice device_;
+    PFN_vkDestroyPipeline destroy_;
+    RootSignature* root_;
+    IUnknown* owner;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+};
+
+HRESULT create_triangle_pipeline(DeviceState& state, IUnknown* owner, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d,
+                                 REFIID riid, void** out) {
+    auto* root = RootSignature::from<RootSignature>(d.pRootSignature);
+    if (!root || !root->belongs_to(state)) return E_INVALIDARG;
+    const auto& r = d.RasterizerState;
+    const auto& b = d.BlendState.RenderTarget[0];
+    if (d.PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE || d.NumRenderTargets != 1 ||
+        d.RTVFormats[0] != DXGI_FORMAT_R8G8B8A8_UNORM || d.DSVFormat != DXGI_FORMAT_UNKNOWN ||
+        d.SampleDesc.Count != 1 || d.SampleDesc.Quality || d.InputLayout.NumElements || d.GS.BytecodeLength ||
+        d.HS.BytecodeLength || d.DS.BytecodeLength || d.StreamOutput.NumEntries || d.StreamOutput.NumStrides ||
+        d.IBStripCutValue != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED || d.NodeMask > 1 || d.Flags ||
+        d.CachedPSO.CachedBlobSizeInBytes || r.FillMode != D3D12_FILL_MODE_SOLID || r.CullMode != D3D12_CULL_MODE_NONE ||
+        !r.DepthClipEnable || r.DepthBias || r.DepthBiasClamp || r.SlopeScaledDepthBias || r.ForcedSampleCount ||
+        r.MultisampleEnable || r.AntialiasedLineEnable || r.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF ||
+        d.DepthStencilState.DepthEnable || d.DepthStencilState.StencilEnable || d.BlendState.AlphaToCoverageEnable ||
+        d.BlendState.IndependentBlendEnable || b.BlendEnable || b.LogicOpEnable || (b.RenderTargetWriteMask & ~15))
+        return E_NOTIMPL;
+    std::vector<uint32_t> words[2];
+    constexpr VkShaderStageFlagBits stages[]{VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
+    HRESULT hr = translated_words(d.VS, stages[0], words[0]);
+    if (FAILED(hr)) return hr;
+    hr = translated_words(d.PS, stages[1], words[1]);
+    if (FAILED(hr)) return hr;
+    VkDevice dev = state.info.device;
+    const auto proc = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+        state.info.get_instance_proc(state.info.instance, "vkGetDeviceProcAddr"));
+    if (!proc) return E_NOTIMPL;
+    auto make_module = reinterpret_cast<PFN_vkCreateShaderModule>(proc(dev, "vkCreateShaderModule"));
+    auto drop_module = reinterpret_cast<PFN_vkDestroyShaderModule>(proc(dev, "vkDestroyShaderModule"));
+    auto make_pipeline = reinterpret_cast<PFN_vkCreateGraphicsPipelines>(proc(dev, "vkCreateGraphicsPipelines"));
+    auto drop_pipeline = reinterpret_cast<PFN_vkDestroyPipeline>(proc(dev, "vkDestroyPipeline"));
+    if (!make_module || !drop_module || !make_pipeline || !drop_pipeline) return E_NOTIMPL;
+    auto* object = new GraphicsPipeline(dev, drop_pipeline, root, owner);
+    VkPipelineShaderStageCreateInfo shader[2]{};
+    VkResult result = VK_SUCCESS;
+    for (size_t i = 0; i < 2; ++i) {
+        VkShaderModuleCreateInfo module{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        module.codeSize = words[i].size() * 4;
+        module.pCode = words[i].data();
+        shader[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        shader[i].stage = stages[i];
+        shader[i].pName = "main";
+        result = make_module(dev, &module, nullptr, &shader[i].module);
+        if (result != VK_SUCCESS) break;
+    }
+    if (result == VK_SUCCESS) {
+        VkPipelineVertexInputStateCreateInfo input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        viewport.viewportCount = viewport.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        raster.polygonMode = VK_POLYGON_MODE_FILL;
+        raster.frontFace = r.FrontCounterClockwise ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+        raster.lineWidth = 1.f;
+        VkPipelineMultisampleStateCreateInfo samples{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        samples.pSampleMask = &d.SampleMask;
+        VkPipelineColorBlendAttachmentState attachment{};
+        attachment.colorWriteMask = b.RenderTargetWriteMask;
+        VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        blend.attachmentCount = 1;
+        blend.pAttachments = &attachment;
+        constexpr VkDynamicState dynamic_states[]{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dynamic.dynamicStateCount = 2;
+        dynamic.pDynamicStates = dynamic_states;
+        const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+        VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+        rendering.colorAttachmentCount = 1;
+        rendering.pColorAttachmentFormats = &format;
+        VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        info.pNext = &rendering;
+        info.stageCount = 2;
+        info.pStages = shader;
+        info.pVertexInputState = &input;
+        info.pInputAssemblyState = &assembly;
+        info.pViewportState = &viewport;
+        info.pRasterizationState = &raster;
+        info.pMultisampleState = &samples;
+        info.pColorBlendState = &blend;
+        info.pDynamicState = &dynamic;
+        info.layout = root->layout();
+        result = make_pipeline(dev, VK_NULL_HANDLE, 1, &info, nullptr, &object->pipeline);
+    }
+    for (auto& s : shader) if (s.module) drop_module(dev, s.module, nullptr);
+    if (result != VK_SUCCESS) {
+        object->Release();
+        return result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY ? E_OUTOFMEMORY : E_FAIL;
+    }
+    return hand_out(object, riid, out);
+}
 
 class Device final
     : public Object<Device, ID3D12Device11Stubs, ID3D12Object, ID3D12Device, ID3D12Device1, ID3D12Device2,
@@ -1376,6 +1566,7 @@ public:
         state_.context = std::make_unique<recity::VulkanContext>(get_device, info.device,
                                                                   info.separate_depth_stencil_layouts,
                                                                   info.conditional_rendering);
+        state_.context->set_viewport_limits(properties.limits);
         if (info.host_image_copy) load_host_image_copy(get_device);
         if (info.bindless && state_.context->loaded() && !create_bindless(get_device))
             std::fprintf(stderr, "[rt] d3d12: the bindless set 0 could not be created\n");
@@ -1514,11 +1705,23 @@ public:
         return d3d12_trace::result(method, create_command_allocator(type, riid, out, identity()));
     }
 
+    HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
+                                                         REFIID riid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!desc) return E_INVALIDARG;
+        try {
+            return d3d12_trace::result("ID3D12Device::CreateGraphicsPipelineState",
+                                       create_triangle_pipeline(state_, identity(), *desc, riid, out));
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
+    }
+
     HRESULT STDMETHODCALLTYPE CreateCommandList(UINT, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator* allocator,
                                                 ID3D12PipelineState* state, REFIID riid, void** out) override {
         constexpr auto method = "ID3D12Device::CreateCommandList";
-        if (state) stub("ID3D12Device::CreateCommandList(initial pipeline state)");
-        return d3d12_trace::result(method, create_command_list(type, allocator, riid, out, identity()));
+        return d3d12_trace::result(method, create_command_list(type, allocator, riid, out, identity(), state));
     }
 
     // Device4: a list created closed, without an allocator.
@@ -2967,6 +3170,26 @@ VkDescriptorSet bindless_set(ID3D12Device* device) {
 VkDescriptorSetLayout bindless_set_layout(ID3D12Device* device) {
     const recity::BindlessSet* set = bindless_of(device);
     return set ? set->layout() : VK_NULL_HANDLE;
+}
+
+std::vector<uint32_t> translated_shader_blob(const std::vector<uint32_t>& words, VkShaderStageFlagBits stage) {
+    std::vector<uint32_t> result{kTranslatedMagic, 1, static_cast<uint32_t>(stage)};
+    result.insert(result.end(), words.begin(), words.end());
+    return result;
+}
+
+bool graphics_pipeline_binding(ID3D12PipelineState* state, IUnknown* device, VkPipeline& pipeline,
+                               ID3D12RootSignature*& root) {
+    auto* pso = GraphicsPipeline::from<GraphicsPipeline>(state);
+    if (!pso || pso->owner != device) return false;
+    pipeline = pso->pipeline;
+    root = pso->root_;
+    return true;
+}
+
+bool graphics_root_constant_range(ID3D12RootSignature* root, UINT parameter, UINT& first_word, UINT& word_count) {
+    auto* impl = RootSignature::from<RootSignature>(root);
+    return impl && impl->constants(parameter, first_word, word_count);
 }
 
 VkPipelineLayout root_signature_pipeline_layout(ID3D12RootSignature* signature) {

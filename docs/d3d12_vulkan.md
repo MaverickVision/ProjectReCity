@@ -417,14 +417,22 @@ layout. It retains the parsed signature and packed SGPR map and owns a Vulkan pi
 set 0 and the translator's 144-byte VS/PS push-constant range. Signatures that need spill storage and devices
 without the bindless set or enough push-constant space are refused.
 
+For the first graphics draw, the host can pass a validated, offline-translated VS/PS pair via
+`translated_shader_blob`. A direct command list snapshots the PSO, bound RTV, viewport, scissor and packed
+root constants on each `DrawInstanced`. The supported path uses vertex IDs, one single-sample RGBA8 UNORM
+target and a triangle list with solid fill, no culling, blending or depth. In `d3d12_triangle`, four draws
+update a pixel shader's color through both D3D12 root-constant setters. All 64 × 64 pixels of each draw,
+including the diagonal edge, are checked against equivalent native D3D12 on the same adapter. The fixture
+shaders are handwritten RDNA2 assembled with llvm-mc and translated with rdna2spirv.py.
+
 Known gaps: buffer and constant-buffer views (UAV clears read the descriptor bytes, so they do not wait on view
-creation), root descriptors and tables, static samplers, PSOs, draws, typeless volume RTVs,
+creation), root descriptors and tables, static samplers, guest shader-to-SPIR-V lookup, vertex-buffer input,
+indexed draws, graphics state beyond the subset above, typeless volume RTVs,
 placed resources, `GetGPUVirtualAddress` (the shared buffer arena), depth-stencil resolves,
 1D textures and the swapchain;
 default-heap buffers are not zero-filled yet; a fence cannot be signalled to a lower value (Vulkan timelines only
 increase; such a signal is reported and dropped); the GCL8
-front/back stencil references are recorded but not applied, because there is no pipeline or draw path for them to
-affect.
+front/back stencil references are recorded and await a graphics pipeline that enables stencil.
 
 Build `runtime/` (Vulkan SDK and Python 3 on `PATH`) and run `ctest --test-dir <build> --output-on-failure` for the
 CPU tests:

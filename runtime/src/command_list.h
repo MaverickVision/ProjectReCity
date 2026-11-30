@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <variant>
@@ -346,6 +347,16 @@ struct ResolveSubresource {
 inline constexpr std::uint32_t texture_data_pitch_alignment = 256;
 inline constexpr std::uint32_t texture_data_placement_alignment = 512;
 
+struct GraphicsDraw {
+    TargetView target{};
+    std::uintptr_t pipeline = 0, layout = 0;
+    std::shared_ptr<void> pipeline_owner;
+    std::array<float, 6> viewport{};  // x, y, width, height, min depth, max depth
+    Rect scissor{};
+    std::vector<std::uint32_t> constants;
+    std::uint32_t vertices = 0, instances = 0, first_vertex = 0, first_instance = 0;
+};
+
 struct ClearRenderTarget {
     TargetView target;
     ClearColor color;
@@ -476,7 +487,7 @@ struct ResolveQueries {
 using Command = std::variant<TransitionBarrier, UavBarrier, AliasingBarrier, GlobalBarrier, BufferBarrier,
                              TextureBarrier, ClearRenderTarget, ClearDepthStencil, CopyBuffer, CopyTexture,
                              CopyResource, ResolveSubresource, Predication, ClearUnorderedAccess, DiscardResource,
-                             WriteImmediate, AtomicCopyBuffer, BeginQuery, EndQuery, ResolveQueries>;
+                             WriteImmediate, AtomicCopyBuffer, BeginQuery, EndQuery, ResolveQueries, GraphicsDraw>;
 
 class CommandList {
 public:
@@ -491,6 +502,7 @@ public:
         return true;
     }
 
+    bool draw(GraphicsDraw draw) { return append(std::move(draw)); }
     bool uav_barrier(const UavBarrier& barrier) { return append(barrier); }
     bool aliasing_barrier(const AliasingBarrier& barrier) { return append(barrier); }
 

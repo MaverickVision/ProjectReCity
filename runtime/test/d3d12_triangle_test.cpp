@@ -1,0 +1,412 @@
+// Draw and read back a translated synthetic triangle through the Xbox D3D12 device proxy.
+// The same commands with equivalent HLSL run on the matching native D3D12 adapter.
+#include "vk_test_device.h"
+#include "../shims/d3d12_com.h"
+#include "../shims/d3d12_xs_device.h"
+
+#include <d3dcompiler.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+
+#include <array>
+#include <cwchar>
+#include <filesystem>
+#include <fstream>
+
+using Microsoft::WRL::ComPtr;
+
+#define CHECK(condition) do { \
+    if (!(condition)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #condition); return false; } \
+} while (0)
+
+#define CHECK_HR(call) do { \
+    const HRESULT check_result = (call); \
+    if (FAILED(check_result)) { \
+        std::fprintf(stderr, "line %d: %s returned 0x%08lX\n", __LINE__, #call, \
+                     static_cast<unsigned long>(check_result)); \
+        return false; \
+    } \
+} while (0)
+
+namespace {
+constexpr UINT width = 64, height = 64;
+constexpr auto format = DXGI_FORMAT_R8G8B8A8_UNORM;
+using Color = std::array<std::uint8_t, 4>;
+static_assert(sizeof(Color) == 4);
+constexpr Color background{17, 34, 51, 68};
+constexpr std::array<Color, 4> colors{{
+    {219, 31, 137, 243},
+    {41, 207, 53, 161},
+    {73, 179, 199, 113},
+    {73, 91, 239, 27},
+}};
+using Frames = std::array<std::vector<Color>, colors.size()>;
+
+constexpr char hlsl[] = R"(
+float4 vs_main(uint vertex : SV_VertexID) : SV_Position {
+    return float4(vertex == 1 ? 0.5 : -0.5, vertex == 2 ? -0.5 : 0.5, 0, 1);
+}
+cbuffer RootColor : register(b0) { float4 color; };
+float4 ps_main() : SV_Target0 { return color; }
+)";
+
+std::array<FLOAT, 4> unorm(Color color) {
+    return {color[0] / 255.0f, color[1] / 255.0f, color[2] / 255.0f, color[3] / 255.0f};
+}
+
+std::array<UINT, 4> root_values(Color color) {
+    const auto floats = unorm(color);
+    std::array<UINT, 4> words;
+    static_assert(sizeof(words) == sizeof(floats));
+    std::memcpy(words.data(), floats.data(), sizeof(words));
+    return words;
+}
+
+bool read_words(const wchar_t* path, std::vector<std::uint32_t>& words) {
+    std::ifstream file(std::filesystem::path(path), std::ios::binary | std::ios::ate);
+    const std::streamoff size = file.tellg();
+    if (size <= 0 || size % sizeof(std::uint32_t) != 0) {
+        std::fwprintf(stderr, L"Cannot read SPIR-V words from %ls\n", path);
+        return false;
+    }
+    words.resize(static_cast<std::size_t>(size) / sizeof(std::uint32_t));
+    file.seekg(0);
+    CHECK(file.read(reinterpret_cast<char*>(words.data()), size));
+    return true;
+}
+
+bool compile_hlsl(const char* entry, const char* profile, ComPtr<ID3DBlob>& shader) {
+    ComPtr<ID3DBlob> errors;
+    const HRESULT result = D3DCompile(hlsl, sizeof(hlsl) - 1, "d3d12_triangle.hlsl", nullptr, nullptr,
+                                      entry, profile, D3DCOMPILE_ENABLE_STRICTNESS, 0, &shader, &errors);
+    if (FAILED(result) && errors)
+        std::fprintf(stderr, "D3DCompile %s: %s\n", entry, static_cast<const char*>(errors->GetBufferPointer()));
+    CHECK_HR(result);
+    return true;
+}
+
+bool create_native_device(const VkPhysicalDeviceIDProperties& id, ComPtr<ID3D12Device>& device) {
+    CHECK(id.deviceLUIDValid);
+    LUID luid{};
+    static_assert(sizeof(luid) == VK_LUID_SIZE);
+    std::memcpy(&luid, id.deviceLUID, sizeof(luid));
+    ComPtr<IDXGIFactory4> factory;
+    CHECK_HR(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
+    ComPtr<IDXGIAdapter1> adapter;
+    CHECK_HR(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter)));
+    DXGI_ADAPTER_DESC1 desc{};
+    CHECK_HR(adapter->GetDesc1(&desc));
+    CHECK(!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE));
+    std::printf("Native D3D12 adapter matches Vulkan LUID (vendor %04x, device %04x)\n",
+                desc.VendorId, desc.DeviceId);
+    CHECK_HR(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+    return true;
+}
+
+bool create_proxy_device(const vktest::Device& vk, const VkPhysicalDeviceProperties& properties,
+                         ComPtr<ID3D12Device>& device) {
+    rt::d3d12::VulkanDeviceInfo info{};
+    info.get_instance_proc = vk.instance_proc;
+    info.instance = vk.instance;
+    info.physical = vk.physical;
+    info.device = vk.device;
+    info.queue = vk.queue;
+    info.queue_family = vk.family;
+    info.max_push_constants_size = properties.limits.maxPushConstantsSize;
+    info.bindless = vk.bindless;
+    info.bindless_partially_bound = vk.partially_bound;
+    info.texture_compression_bc = vk.bc;
+    ComPtr<ID3D12Device> inner;
+    CHECK_HR(rt::d3d12::create_vulkan_device(info, IID_PPV_ARGS(&inner)));
+    CHECK_HR(rt::d3d12_xs::create_device_proxy(inner.Get(), IID_PPV_ARGS(&device)));
+    rt::d3d12::set_device_outer(inner.Detach(), device.Get());
+    return true;
+}
+
+bool render(ID3D12Device* device, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECODE ps, bool xbox_abi, Frames& pixels) {
+    D3D12_ROOT_PARAMETER parameter{};
+    parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    parameter.Constants = {0, 0, 4};
+    parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    const D3D12_ROOT_SIGNATURE_DESC root_desc{1, &parameter, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ComPtr<ID3DBlob> root_blob;
+    CHECK_HR(D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &root_blob, nullptr));
+    ComPtr<ID3D12RootSignature> root;
+    CHECK_HR(device->CreateRootSignature(0, root_blob->GetBufferPointer(), root_blob->GetBufferSize(),
+                                         IID_PPV_ARGS(&root)));
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_desc{};
+    pso_desc.pRootSignature = root.Get();
+    pso_desc.VS = vs;
+    pso_desc.PS = ps;
+    pso_desc.BlendState.RenderTarget[0] = {
+        FALSE, FALSE, D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
+        D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD, D3D12_LOGIC_OP_NOOP,
+        D3D12_COLOR_WRITE_ENABLE_ALL,
+    };
+    pso_desc.SampleMask = UINT_MAX;
+    pso_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pso_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pso_desc.RasterizerState.DepthClipEnable = TRUE;
+    pso_desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    pso_desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    pso_desc.DepthStencilState.FrontFace = {
+        D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS,
+    };
+    pso_desc.DepthStencilState.BackFace = pso_desc.DepthStencilState.FrontFace;
+    pso_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pso_desc.NumRenderTargets = 1;
+    pso_desc.RTVFormats[0] = format;
+    pso_desc.SampleDesc.Count = 1;
+    ComPtr<ID3D12PipelineState> pso;
+    CHECK_HR(device->CreateGraphicsPipelineState(&pso_desc, IID_PPV_ARGS(&pso)));
+
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+    D3D12_RESOURCE_DESC texture{};
+    texture.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    texture.Width = width;
+    texture.Height = height;
+    texture.DepthOrArraySize = texture.MipLevels = 1;
+    texture.Format = format;
+    texture.SampleDesc.Count = 1;
+    texture.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    ComPtr<ID3D12Resource> target;
+    CHECK_HR(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texture,
+        D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&target)));
+    const D3D12_DESCRIPTOR_HEAP_DESC rtv_desc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    ComPtr<ID3D12DescriptorHeap> rtv_heap;
+    CHECK_HR(device->CreateDescriptorHeap(&rtv_desc, IID_PPV_ARGS(&rtv_heap)));
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
+    if (xbox_abi) {
+        CHECK(rt::d3d12_xs::is_heap_proxy(rtv_heap.Get()));
+        // Xbox heap slot 9 returns the handle in RAX. The native C++ ABI uses a hidden return pointer.
+        using GetCpuHandle = SIZE_T(WINAPI*)(ID3D12DescriptorHeap*);
+        const auto* vtable = *reinterpret_cast<void***>(rtv_heap.Get());
+        rtv.ptr = reinterpret_cast<GetCpuHandle>(vtable[9])(rtv_heap.Get());
+    } else {
+        rtv = rtv_heap->GetCPUDescriptorHandleForHeapStart();
+    }
+    CHECK(rtv.ptr != 0);
+    device->CreateRenderTargetView(target.Get(), nullptr, rtv);
+
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    UINT64 total = 0;
+    device->GetCopyableFootprints(&texture, 0, 1, 0, &footprint, nullptr, nullptr, &total);
+    CHECK(total != UINT64_MAX && footprint.Footprint.Width == width && footprint.Footprint.Height == height);
+    CHECK(footprint.Footprint.RowPitch >= width * sizeof(Color));
+    CHECK(footprint.Offset + (height - 1) * UINT64(footprint.Footprint.RowPitch) + width * sizeof(Color) <= total);
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = total;
+    buffer.Height = buffer.SampleDesc.Count = 1;
+    buffer.DepthOrArraySize = buffer.MipLevels = 1;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    std::array<ComPtr<ID3D12Resource>, colors.size()> readbacks;
+    for (auto& readback : readbacks)
+        CHECK_HR(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)));
+
+    const D3D12_COMMAND_QUEUE_DESC queue_desc{};
+    ComPtr<ID3D12CommandQueue> queue;
+    CHECK_HR(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue)));
+    ComPtr<ID3D12CommandAllocator> allocator;
+    CHECK_HR(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)));
+    ComPtr<ID3D12GraphicsCommandList> list;
+    CHECK_HR(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+                                       IID_PPV_ARGS(&list)));
+    ComPtr<ID3D12Fence> fence;
+    CHECK_HR(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+    struct Event {
+        HANDLE handle = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        ~Event() { if (handle) CloseHandle(handle); }
+    } event;
+    CHECK(event.handle);
+
+    const D3D12_VIEWPORT viewport{0, 0, static_cast<FLOAT>(width), static_cast<FLOAT>(height), 0, 1};
+    const D3D12_RECT scissor{0, 0, width, height};
+    const auto clear = unorm(background);
+    const auto bind = [&] {
+        list->SetGraphicsRootSignature(root.Get());
+        list->SetPipelineState(pso.Get());
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list->RSSetViewports(1, &viewport);
+        list->RSSetScissorRects(1, &scissor);
+        list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    };
+    const auto draw_and_copy = [&](ID3D12Resource* readback) {
+        list->ClearRenderTargetView(rtv, clear.data(), 0, nullptr);
+        list->DrawInstanced(3, 1, 0, 0);
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition = {target.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                              D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        list->ResourceBarrier(1, &barrier);
+        D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+        src.pResource = target.Get();
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.pResource = readback;
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint = footprint;
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        list->ResourceBarrier(1, &barrier);
+    };
+    const auto submit = [&](UINT64 value) {
+        CHECK_HR(list->Close());
+        ID3D12CommandList* lists[] = {list.Get()};
+        queue->ExecuteCommandLists(1, lists);
+        CHECK_HR(queue->Signal(fence.Get(), value));
+        CHECK_HR(fence->SetEventOnCompletion(value, event.handle));
+        CHECK(WaitForSingleObject(event.handle, 5000) == WAIT_OBJECT_0);
+        return true;
+    };
+
+    bind();
+    const auto first = root_values(colors[0]);
+    list->SetGraphicsRoot32BitConstants(0, 4, first.data(), 0);
+    draw_and_copy(readbacks[0].Get());
+    const auto second = root_values(colors[1]);
+    list->SetGraphicsRoot32BitConstant(0, second[0], 0);
+    list->SetGraphicsRoot32BitConstants(0, 3, second.data() + 1, 1);
+    draw_and_copy(readbacks[1].Get());
+    CHECK(submit(1));
+
+    CHECK_HR(allocator->Reset());
+    CHECK_HR(list->Reset(allocator.Get(), nullptr));
+    bind();
+    const auto third = root_values(colors[2]);
+    for (UINT component = 0; component < third.size(); ++component)
+        list->SetGraphicsRoot32BitConstant(0, third[component], component);
+    draw_and_copy(readbacks[2].Get());
+    const auto fourth = root_values(colors[3]);
+    // A partial update keeps the first component from the preceding draw in this recording.
+    list->SetGraphicsRoot32BitConstants(0, 3, fourth.data() + 1, 1);
+    draw_and_copy(readbacks[3].Get());
+    CHECK(submit(2));
+
+    const D3D12_RANGE range{0, static_cast<SIZE_T>(total)}, no_writes{};
+    for (std::size_t frame = 0; frame < pixels.size(); ++frame) {
+        void* mapped = nullptr;
+        CHECK_HR(readbacks[frame]->Map(0, &range, &mapped));
+        CHECK(mapped);
+        const auto* data = static_cast<const std::uint8_t*>(mapped) + footprint.Offset;
+        auto& image = pixels[frame];
+        image.resize(width * height);
+        for (UINT y = 0; y < height; ++y)
+            std::memcpy(image.data() + y * width, data + y * footprint.Footprint.RowPitch, width * sizeof(Color));
+        readbacks[frame]->Unmap(0, &no_writes);
+    }
+    CHECK_HR(device->GetDeviceRemovedReason());
+    return true;
+}
+
+void print_color(FILE* stream, Color color) {
+    std::fprintf(stream, "(%u,%u,%u,%u)", unsigned(color[0]), unsigned(color[1]),
+                 unsigned(color[2]), unsigned(color[3]));
+}
+
+bool check_pixels(const char* backend, const Frames& frames) {
+    bool ok = true;
+    for (std::size_t frame = 0; frame < frames.size(); ++frame) {
+        const auto& image = frames[frame];
+        UINT foreground = 0, exterior = 0, mismatches = 0;
+        for (UINT y = 0; y < height; ++y) {
+            for (UINT x = 0; x < width; ++x) {
+                const Color actual = image[y * width + x];
+                foreground += actual == colors[frame];
+                exterior += actual == background;
+                // Pixel centers are (x+0.5,y+0.5). The diagonal centers on x+y==63 are compared to native below.
+                const bool diagonal = x >= 16 && y >= 16 && x + y == 63;
+                const Color expected = x >= 16 && y >= 16 && x + y < 63 ? colors[frame] : background;
+                if (actual == expected || (diagonal && actual == colors[frame])) continue;
+                if (mismatches++ == 0) {
+                    std::fprintf(stderr, "%s draw %zu first unexpected pixel (%u,%u): ", backend, frame + 1, x, y);
+                    print_color(stderr, actual);
+                    std::fputs(" expected ", stderr);
+                    print_color(stderr, expected);
+                    std::fputc('\n', stderr);
+                }
+            }
+        }
+        std::printf("%s draw %zu: %u triangle pixels ", backend, frame + 1, foreground);
+        print_color(stdout, colors[frame]);
+        std::printf(", %u background pixels ", exterior);
+        print_color(stdout, background);
+        std::printf(", %u coverage/color mismatches\n", mismatches);
+        ok &= mismatches == 0;
+    }
+    return ok;
+}
+
+bool run_test(const vktest::Device& vk, const VkPhysicalDeviceProperties2& properties,
+              const VkPhysicalDeviceIDProperties& id, const wchar_t* vs_path, const wchar_t* ps_path) {
+    std::vector<std::uint32_t> vs_words, ps_words;
+    CHECK(read_words(vs_path, vs_words) && read_words(ps_path, ps_words));
+    const auto vs_blob = rt::d3d12::translated_shader_blob(vs_words, VK_SHADER_STAGE_VERTEX_BIT);
+    const auto ps_blob = rt::d3d12::translated_shader_blob(ps_words, VK_SHADER_STAGE_FRAGMENT_BIT);
+    CHECK(!vs_blob.empty() && !ps_blob.empty());
+
+    ComPtr<ID3D12Device> native;
+    CHECK(create_native_device(id, native));
+    ComPtr<ID3DBlob> native_vs, native_ps;
+    CHECK(compile_hlsl("vs_main", "vs_5_0", native_vs) && compile_hlsl("ps_main", "ps_5_0", native_ps));
+    Frames reference;
+    CHECK(render(native.Get(), {native_vs->GetBufferPointer(), native_vs->GetBufferSize()},
+                               {native_ps->GetBufferPointer(), native_ps->GetBufferSize()}, false, reference));
+    CHECK(check_pixels("D3D12", reference));
+
+    ComPtr<ID3D12Device> proxy;
+    CHECK(create_proxy_device(vk, properties.properties, proxy));
+    Frames translated;
+    std::puts("Drawing on the Vulkan-backed Xbox D3D12 proxy");
+    CHECK(render(proxy.Get(), {vs_blob.data(), vs_blob.size() * sizeof(std::uint32_t)},
+                              {ps_blob.data(), ps_blob.size() * sizeof(std::uint32_t)}, true, translated));
+    CHECK(check_pixels("Vulkan", translated));
+    proxy.Reset();
+    CHECK(vk.validation_errors() == 0);
+
+    bool match = true;
+    for (std::size_t frame = 0; frame < reference.size(); ++frame) {
+        const auto [actual, expected] = std::mismatch(translated[frame].begin(), translated[frame].end(),
+                                                       reference[frame].begin());
+        if (actual == translated[frame].end()) continue;
+        const auto pixel = static_cast<std::size_t>(actual - translated[frame].begin());
+        std::fprintf(stderr, "Draw %zu differs from native D3D12 at (%zu,%zu): ", frame + 1, pixel % width, pixel / width);
+        print_color(stderr, *actual);
+        std::fputs(" vs ", stderr);
+        print_color(stderr, *expected);
+        std::fputc('\n', stderr);
+        match = false;
+    }
+    if (match) std::printf("All %zu RGBA8 pixels match native D3D12 byte for byte\n", colors.size() * width * height);
+    return match;
+}
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    if (argc != 3) {
+        std::fputs("usage: d3d12_triangle_test <translated VS.spv> <translated PS.spv>\n", stderr);
+        return 1;
+    }
+    vktest::Device vk;
+    const auto status = vk.initialize();
+    if (status == vktest::DeviceStatus::unavailable) {
+        std::puts("skip: Vulkan 1.3 with the required graphics device features is unavailable");
+        return 77;
+    }
+    if (status != vktest::DeviceStatus::ready) return 1;
+    VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+    VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
+    vk.instance_fn<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2")(vk.physical, &properties);
+    const auto& gpu = properties.properties;
+    std::printf("Vulkan device: %s (vendor %04x, device %04x, driver 0x%08x, validation %s)\n",
+                gpu.deviceName, gpu.vendorID, gpu.deviceID, gpu.driverVersion, vk.validation ? "on" : "off");
+    if (!vk.bindless || gpu.limits.maxPushConstantsSize < 144) {
+        std::puts("skip: bindless descriptor features and 144 push-constant bytes are required");
+        return 77;
+    }
+    return run_test(vk, properties, id, argv[1], argv[2]) ? 0 : 1;
+}
