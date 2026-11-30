@@ -1,7 +1,7 @@
 // A Vulkan-backed ID3D12Device (PC ABI) for the Xbox-ABI device proxy (d3d12_xs_device.cpp) to forward to.
 // Implemented: queues, allocators, command lists, fences, descriptor heaps, render-target and depth-stencil views,
 // committed buffers and textures (2D, multisampled 2D, 3D) and their 1/2/3 variants, allocation info, CPU
-// texture copies (WriteToSubresource/ReadFromSubresource), query heaps, constants-only graphics root signatures
+// texture copies (WriteToSubresource/ReadFromSubresource), query heaps, graphics constants and texture tables
 // and some feature queries. Everything else is a generated stub that reports itself once. See sections 4.1/4.2
 // of docs/d3d12_vulkan.md for what each answer means and what is still open.
 #include "d3d12_com.h"
@@ -19,6 +19,7 @@
 #include "../src/resource_tiling.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -35,7 +36,6 @@ namespace {
 
 // Every descriptor slot is this many bytes; an RTV or DSV slot holds a recity::TargetView. The console's own
 // increments are open question 4 in docs/d3d12_vulkan.md; the application reads them from the device, as it must.
-constexpr UINT kDescriptorSize = 32;
 static_assert(sizeof(recity::TargetView) <= kDescriptorSize);
 
 // The shader model and root signature version this layer can honour. Nothing in the runtime compiles DXIL: the
@@ -558,12 +558,16 @@ struct DeviceState {
     // The first memory type with `required`, preferring one that also has `preferred`. `chosen`, when given, receives
     // the property flags of the type the memory came from.
     VkDeviceMemory allocate(const VkMemoryRequirements& requirements, VkMemoryPropertyFlags required,
-                            VkMemoryPropertyFlags preferred, VkMemoryPropertyFlags* chosen = nullptr) const {
+                            VkMemoryPropertyFlags preferred, VkMemoryPropertyFlags* chosen = nullptr,
+                            VkMemoryAllocateFlags allocation_options = 0) const {
+        VkMemoryAllocateFlagsInfo allocation_flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+        allocation_flags.flags = allocation_options;
         for (const VkMemoryPropertyFlags flags : {required | preferred, required}) {
             for (std::uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
                 if (!(requirements.memoryTypeBits & (1u << i))) continue;
                 if ((memory.memoryTypes[i].propertyFlags & flags) != flags) continue;
                 VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                if (allocation_flags.flags) allocate.pNext = &allocation_flags;
                 allocate.allocationSize = requirements.size;
                 allocate.memoryTypeIndex = i;
                 VkDeviceMemory out = VK_NULL_HANDLE;
@@ -575,6 +579,66 @@ struct DeviceState {
         }
         return VK_NULL_HANDLE;
     }
+
+    // Table pointers can be truncated to 32 bits by the guest. Both heap types therefore live in one
+    // mapped buffer and use byte offsets relative to the same push-constant heap base. Offset zero is null.
+    static constexpr UINT descriptor_arena_bytes = 64 * 1024 * 1024;
+    std::mutex arena_mutex;
+    VkBuffer arena_buffer = VK_NULL_HANDLE;
+    VkDeviceMemory arena_memory = VK_NULL_HANDLE;
+    VkDeviceAddress arena_base = 0;
+    void* arena_mapping = nullptr;
+    std::map<UINT, UINT> arena_heaps;  // live offset -> length; releasing a heap makes the gap reusable
+
+    void destroy_descriptor_arena() {
+        auto& vk = context->vk;
+        if (arena_mapping) vk.vkUnmapMemory(info.device, arena_memory);
+        if (arena_buffer) vk.vkDestroyBuffer(info.device, arena_buffer, nullptr);
+        if (arena_memory) vk.vkFreeMemory(info.device, arena_memory, nullptr);
+        arena_mapping = nullptr;
+        arena_buffer = VK_NULL_HANDLE;
+        arena_memory = VK_NULL_HANDLE;
+        arena_base = 0;
+    }
+
+    bool create_descriptor_arena() {
+        auto& vk = context->vk;
+        if (!vk.vkGetBufferDeviceAddress) return false;
+        VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        buffer.size = descriptor_arena_bytes;
+        buffer.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        if (vk.vkCreateBuffer(info.device, &buffer, nullptr, &arena_buffer) != VK_SUCCESS) return false;
+        VkMemoryRequirements requirements{};
+        vk.vkGetBufferMemoryRequirements(info.device, arena_buffer, &requirements);
+        arena_memory = allocate(requirements, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT);
+        if (arena_memory && vk.vkBindBufferMemory(info.device, arena_buffer, arena_memory, 0) == VK_SUCCESS &&
+            vk.vkMapMemory(info.device, arena_memory, 0, descriptor_arena_bytes, 0, &arena_mapping) == VK_SUCCESS) {
+            VkBufferDeviceAddressInfo address{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+            address.buffer = arena_buffer;
+            arena_base = vk.vkGetBufferDeviceAddress(info.device, &address);
+            if (arena_base) return true;
+        }
+        destroy_descriptor_arena();
+        return false;
+    }
+
+    bool reserve_descriptor_heap(UINT64 bytes, UINT& offset, std::byte*& slots) {
+        std::lock_guard lock(arena_mutex);
+        if (bytes > descriptor_arena_bytes - kDescriptorSize || (!arena_base && !create_descriptor_arena()))
+            return false;
+        UINT start = kDescriptorSize;
+        for (auto [live, length] : arena_heaps) {
+            if (bytes <= live - start) break;
+            start = live + length;
+        }
+        if (bytes > descriptor_arena_bytes - start) return false;
+        arena_heaps.emplace(start, UINT(bytes));
+        offset = start;
+        slots = static_cast<std::byte*>(arena_mapping) + start;
+        std::memset(slots, 0, size_t(bytes));
+        return true;
+    }
 };
 
 class DescriptorHeap final
@@ -584,8 +648,29 @@ public:
     // {4a7d2c90-5e1b-4f63-8c0a-91d3b6e2f417}
     static constexpr GUID kTag{0x4a7d2c90, 0x5e1b, 0x4f63, {0x8c, 0x0a, 0x91, 0xd3, 0xb6, 0xe2, 0xf4, 0x17}};
 
-    explicit DescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC& desc)
-        : desc_(desc), storage_(new std::byte[std::size_t(desc.NumDescriptors) * kDescriptorSize]()) {}
+    DescriptorHeap(DeviceState& device, IUnknown* owner, const D3D12_DESCRIPTOR_HEAP_DESC& desc)
+        : device_(device), owner_(owner), desc_(desc) {}
+
+    bool create() {
+        const auto bytes = UINT64(desc_.NumDescriptors) * kDescriptorSize;
+        if (device_.info.graphics_descriptor_tables && (desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
+            return device_.reserve_descriptor_heap(bytes, offset_, slots_);
+        storage_ = std::make_unique<std::byte[]>(size_t(bytes));
+        slots_ = storage_.get();
+        return true;
+    }
+    ~DescriptorHeap() override {
+        if (offset_) {
+            std::lock_guard lock(device_.arena_mutex);
+            device_.arena_heaps.erase(offset_);
+        }
+    }
+    bool binding(IUnknown* owner, GraphicsDescriptorHeap& result) const {
+        if (owner != owner_ || !offset_ || !device_.bindless) return false;
+        result = {desc_.Type, offset_, UINT64(desc_.NumDescriptors) * kDescriptorSize,
+                  device_.arena_base, device_.bindless->set()};
+        return true;
+    }
 
     // A node mask of 0 reads back as the one node of a single adapter, as on the PC runtime (d3d12_node_mask_test).
     D3D12_DESCRIPTOR_HEAP_DESC STDMETHODCALLTYPE GetDesc() override {
@@ -594,24 +679,28 @@ public:
         return desc;
     }
     D3D12_CPU_DESCRIPTOR_HANDLE STDMETHODCALLTYPE GetCPUDescriptorHandleForHeapStart() override {
-        return {reinterpret_cast<SIZE_T>(storage_.get())};
+        return {reinterpret_cast<SIZE_T>(slots_)};
     }
-    // Shader-visible heaps get a GPU handle; descriptor tables that read it are not implemented yet.
     D3D12_GPU_DESCRIPTOR_HANDLE STDMETHODCALLTYPE GetGPUDescriptorHandleForHeapStart() override {
         if (!(desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)) return {0};
-        return {reinterpret_cast<UINT64>(storage_.get())};
+        return {offset_ ? UINT64(offset_) : reinterpret_cast<UINT64>(slots_)};
     }
 
 private:
+    DeviceState& device_;
+    IUnknown* owner_;
     D3D12_DESCRIPTOR_HEAP_DESC desc_;
     std::unique_ptr<std::byte[]> storage_;
+    std::byte* slots_ = nullptr;
+    UINT offset_ = 0;
 };
 
 // Opaque console addresses are resolved in the owning VulkanContext and never reused.
 D3D12_GPU_VIRTUAL_ADDRESS reserve_buffer_address(UINT64 bytes) {
     constexpr UINT64 alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     constexpr UINT64 limit = UINT64{1} << 48;
-    static std::atomic<UINT64> next{alignment};
+    // A descriptor-table handle must never resolve to an unrelated vertex/index buffer.
+    static std::atomic<UINT64> next{DeviceState::descriptor_arena_bytes};
     if (!bytes || bytes > (UINT64{1} << 40)) return 0;
     const UINT64 span = (bytes + alignment - 1) & ~(alignment - 1);
     UINT64 base = next.load(std::memory_order_relaxed);
@@ -1308,6 +1397,27 @@ struct OwnedRuntime {
 // The translator reads s0..s31 plus two 64-bit base addresses.
 constexpr uint32_t kGraphicsPushConstantBytes = 144;
 
+// Only finite SRV and sampler ranges are consumable by the sampled-image path. Preserve holes and
+// explicit offsets when checking that a table based at an interior heap handle still fits.
+HRESULT describe_table(const rootsig::RootParameter& param, GraphicsRootTable& table) {
+    if (param.ranges.empty()) return E_INVALIDARG;
+    table.heap_type = param.ranges.front().range_type == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER
+        ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    UINT next = 0;
+    for (const auto& range : param.ranges) {
+        if (!range.num_descriptors || range.range_type > D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) return E_INVALIDARG;
+        if ((range.range_type == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) !=
+            (table.heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)) return E_INVALIDARG;
+        if ((range.range_type != D3D12_DESCRIPTOR_RANGE_TYPE_SRV && range.range_type != D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) ||
+            range.num_descriptors == UINT_MAX) return E_NOTIMPL;
+        const UINT offset = range.offset_in_table == rootsig::kRangeOffsetAppend ? next : range.offset_in_table;
+        if (range.num_descriptors > UINT_MAX - offset) return E_INVALIDARG;
+        next = offset + range.num_descriptors;
+        table.descriptors = std::max(table.descriptors, next);
+    }
+    return S_OK;
+}
+
 class RootSignature final
     : public Child<RootSignature, ID3D12RootSignatureStubs, ID3D12Object, ID3D12DeviceChild,
                    ID3D12RootSignature> {
@@ -1315,7 +1425,16 @@ public:
     static constexpr GUID kTag{0x4f763c71, 0xce3e, 0x4609, {0x96, 0x1a, 0xbc, 0xd7, 0xab, 0x82, 0xc2, 0xf1}};
 
     RootSignature(DeviceState& device, rootsig::RootSignature signature, rootsig::PackResult packing)
-        : device_(device), signature_(std::move(signature)), packing_(std::move(packing)) {}
+        : device_(device), signature_(std::move(signature)), packing_(std::move(packing)) {
+        for (UINT i = 0; i < packing_.provenance.size(); ++i) {
+            const auto [param, sub] = packing_.provenance[i];
+            if (!sub && signature_.params[param].type == rootsig::ParamType::Table) {
+                auto& table = tables_[param];
+                describe_table(signature_.params[param], table); // checked at creation
+                table.first_word = i;
+            }
+        }
+    }
 
     ~RootSignature() override {
         if (layout_) device_.context->vk.vkDestroyPipelineLayout(device_.info.device, layout_, nullptr);
@@ -1340,6 +1459,20 @@ public:
     }
 
     VkPipelineLayout layout() const { return layout_; }
+    UINT visible_tables(rootsig::Visibility stage) const {
+        UINT mask = 0;
+        for (UINT i = 0; i < signature_.params.size(); ++i) {
+            const auto visibility = signature_.params[i].visibility;
+            if (tables_[i].descriptors && (visibility == rootsig::Visibility::All || visibility == stage))
+                mask |= 1u << i;
+        }
+        return mask;
+    }
+    bool table(UINT index, GraphicsRootTable& result) const {
+        if (index >= tables_.size() || !tables_[index].descriptors) return false;
+        result = tables_[index];
+        return true;
+    }
     bool belongs_to(DeviceState& device) const { return &device_ == &device; }
     bool allows_input_layout() const {
         return (signature_.flags & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT) != 0;
@@ -1361,13 +1494,79 @@ private:
     DeviceState& device_;
     rootsig::RootSignature signature_;
     rootsig::PackResult packing_;
+    std::array<GraphicsRootTable, rootsig::kMaxUserSgprs> tables_{};
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
 };
 
+// Match the source VS signature to the input layout. The translator uses the D3D register as Location.
+HRESULT apply_vertex_signature(D3D12_SHADER_BYTECODE code, const D3D12_INPUT_LAYOUT_DESC& layout,
+                               std::array<VkVertexInputAttributeDescription, 2>& attributes) {
+    const auto* data = static_cast<const uint8_t*>(code.pShaderBytecode);
+    if (code.BytecodeLength < 4) return E_INVALIDARG;
+    if (std::memcmp(data, "DXBC", 4) != 0) return E_NOTIMPL;
+    constexpr size_t header_size = 32, chunk_header_size = 8;
+    if (code.BytecodeLength < header_size) return E_INVALIDARG;
+    const auto u32 = [](const uint8_t* bytes) {
+        uint32_t value;
+        std::memcpy(&value, bytes, sizeof(value));
+        return value;
+    };
+    const size_t extent = u32(data + 24), chunks = u32(data + 28);
+    if (extent < header_size || extent > code.BytecodeLength ||
+        chunks > (extent - header_size) / 4) return E_INVALIDARG;
+    const size_t table_end = header_size + chunks * 4;
+    const uint8_t* signature = nullptr;
+    size_t signature_size = 0, entry_size = 0;
+    for (size_t i = 0; i < chunks; ++i) {
+        const size_t offset = u32(data + header_size + i * 4);
+        if (offset < table_end || offset > extent - chunk_header_size) return E_INVALIDARG;
+        const size_t size = u32(data + offset + 4);
+        if (size > extent - offset - chunk_header_size) return E_INVALIDARG;
+        const bool extended = std::memcmp(data + offset, "ISG1", 4) == 0;
+        if (!extended && std::memcmp(data + offset, "ISGN", 4) != 0) continue;
+        if (signature) return E_INVALIDARG;
+        signature = data + offset + chunk_header_size;
+        signature_size = size;
+        entry_size = extended ? 32 : 24;
+    }
+    if (!signature) return E_NOTIMPL;
+    if (signature_size < 8) return E_INVALIDARG;
+    const size_t count = u32(signature), entries = u32(signature + 4);
+    if (entries < 8 || entries > signature_size ||
+        count > (signature_size - entries) / entry_size) return E_INVALIDARG;
+    const size_t entries_end = entries + count * entry_size;
+    uint32_t matched_elements = 0, matched_registers = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const auto* entry = signature + entries + i * entry_size;
+        const bool has_stream = entry_size == 32;
+        const auto* fields = entry + (has_stream ? 4 : 0);
+        const size_t name_offset = u32(fields);
+        if (name_offset < entries_end || name_offset >= signature_size ||
+            !std::memchr(signature + name_offset, 0, signature_size - name_offset)) return E_INVALIDARG;
+        if (u32(fields + 8) != 0) continue; // System values are provided by the shader's built-ins.
+        const auto* name = reinterpret_cast<const char*>(signature + name_offset);
+        const uint32_t reg = u32(fields + 16);
+        if ((has_stream && u32(entry)) || u32(fields + 4) != 0 ||
+            u32(fields + 12) != 3 || reg >= layout.NumElements) return E_NOTIMPL; // FLOAT32 only
+        UINT element = 0;
+        while (element < layout.NumElements && _stricmp(name, layout.pInputElementDescs[element].SemanticName)) ++element;
+        if (element == layout.NumElements || (matched_elements & (1u << element)) ||
+            (matched_registers & (1u << reg))) return E_NOTIMPL;
+        attributes[element].location = reg;
+        matched_elements |= 1u << element;
+        matched_registers |= 1u << reg;
+    }
+    return matched_elements == (1u << layout.NumElements) - 1 ? S_OK : E_NOTIMPL;
+}
+
 // ReCity host envelope, version 1. Guest bytecode is resolved through the offline index.
 constexpr uint32_t kTranslatedMagic = 0x50534352; // RCSP
-HRESULT translated_words(OfflineShaderLookup& lookup, D3D12_SHADER_BYTECODE code, VkShaderStageFlagBits stage, bool position_input,
-                         std::vector<uint32_t>& words) {
+struct GraphicsShaderInterface {
+    bool varying = false;
+    bool reads_tables = false;
+};
+HRESULT translated_words(OfflineShaderLookup& lookup, D3D12_SHADER_BYTECODE code, VkShaderStageFlagBits stage,
+                         UINT vertex_input_count, bool tables, GraphicsShaderInterface& interface_info, std::vector<uint32_t>& words) {
     if (!code.pShaderBytecode || !code.BytecodeLength) return E_INVALIDARG;
     uint32_t header[3]{};
     std::memcpy(header, code.pShaderBytecode, (std::min)(code.BytecodeLength, sizeof(header)));
@@ -1389,58 +1588,111 @@ HRESULT translated_words(OfflineShaderLookup& lookup, D3D12_SHADER_BYTECODE code
     const bool vertex = stage == VK_SHADER_STAGE_VERTEX_BIT;
     bool entry = false, has_output = false;
     std::set<uint32_t> supported_inputs, supported_outputs;
-    std::set<uint32_t> floats, position_vectors, position_pointers;
-    uint32_t position_id = 0;
-    bool has_position_input = false;
+    enum class Type { unknown, f32, u32, vec2, vec4, image, sampler, images, samplers, uints, map_buffer };
+    std::map<uint32_t, Type> types;
+    std::set<uint32_t> set0;
+    std::map<uint32_t, uint32_t> locations, bindings;
+    uint32_t vertex_input_mask = 0;
     for (size_t i = 5; i < words.size();) {
         uint32_t n = words[i] >> 16;
         if (!n || n > words.size() - i) return E_INVALIDARG;
         const uint32_t opcode = words[i] & 0xffff;
-        if (opcode == 17) { // OpCapability Shader only
+        if (opcode == 17) { // Shader, Int64, RuntimeDescriptorArray, PhysicalStorageBufferAddresses
             if (n != 2) return E_INVALIDARG;
-            if (words[i + 1] != 1) return E_NOTIMPL;
+            const uint32_t cap = words[i + 1];
+            if (cap != 1 && !(tables && (cap == 11 || cap == 5302 || cap == 5347))) return E_NOTIMPL;
+            if (cap == 5347) interface_info.reads_tables = true;
         } else if (opcode == 10) { // OpExtension
-            return E_NOTIMPL;
-        } else if (position_input && opcode == 22) { // OpTypeFloat
+            const auto matches = [&](const char* extension) {
+                const size_t size = std::strlen(extension) + 1;
+                return (n - 1) == (size + 3) / 4 && !std::memcmp(words.data() + i + 1, extension, size);
+            };
+            if (!tables || (!matches("SPV_KHR_physical_storage_buffer") && !matches("SPV_EXT_descriptor_indexing")))
+                return E_NOTIMPL;
+        } else if (opcode == 21) { // OpTypeInt
+            if (n != 4) return E_INVALIDARG;
+            if (words[i + 2] == 32 && !words[i + 3]) types[words[i + 1]] = Type::u32;
+        } else if (opcode == 22) { // OpTypeFloat
             if (n != 3) return E_INVALIDARG;
-            if (words[i + 2] == 32) floats.insert(words[i + 1]);
-        } else if (position_input && opcode == 23) { // OpTypeVector
+            if (words[i + 2] == 32) types[words[i + 1]] = Type::f32;
+        } else if (opcode == 23) { // OpTypeVector
             if (n != 4) return E_INVALIDARG;
-            // The offline translator uses vec4; vertex fetch fills its missing z/w with 0/1.
-            if ((words[i + 3] == 2 || words[i + 3] == 4) && floats.count(words[i + 2]))
-                position_vectors.insert(words[i + 1]);
-        } else if (position_input && opcode == 32) { // OpTypePointer
+            if (types[words[i + 2]] == Type::f32) {
+                if (words[i + 3] == 2) types[words[i + 1]] = Type::vec2;
+                if (words[i + 3] == 4) types[words[i + 1]] = Type::vec4;
+            }
+        } else if (opcode == 25) { // OpTypeImage: sampled float 2D, single-sample, non-arrayed
+            if (n < 9) return E_INVALIDARG;
+            if (types[words[i + 2]] == Type::f32 && words[i + 3] == 1 && words[i + 4] == 0 &&
+                words[i + 5] == 0 && words[i + 6] == 0 && words[i + 7] == 1 && words[i + 8] == 0)
+                types[words[i + 1]] = Type::image;
+        } else if (opcode == 26) { // OpTypeSampler
+            if (n != 2) return E_INVALIDARG;
+            types[words[i + 1]] = Type::sampler;
+        } else if (opcode == 29) { // OpTypeRuntimeArray
+            if (n != 3) return E_INVALIDARG;
+            const auto element = types[words[i + 2]];
+            if (element == Type::image) types[words[i + 1]] = Type::images;
+            if (element == Type::sampler) types[words[i + 1]] = Type::samplers;
+            if (element == Type::u32) types[words[i + 1]] = Type::uints;
+        } else if (opcode == 30) { // OpTypeStruct: binding 2 is a block containing one uint runtime array.
+            if (n == 3 && types[words[i + 2]] == Type::uints) types[words[i + 1]] = Type::map_buffer;
+        } else if (opcode == 32) { // OpTypePointer
             if (n != 4) return E_INVALIDARG;
-            if (words[i + 2] == 1 && position_vectors.count(words[i + 3])) position_pointers.insert(words[i + 1]);
+            types[words[i + 1]] = types[words[i + 3]];
         } else if (opcode == 71) { // OpDecorate
             if (n < 3) return E_INVALIDARG;
             const uint32_t target = words[i + 1], decoration = words[i + 2];
-            if (decoration == 33 || decoration == 34) return E_NOTIMPL; // Binding / DescriptorSet
+            if (decoration == 33 || decoration == 34) { // Binding / DescriptorSet
+                if (n != 4) return E_INVALIDARG;
+                if (!tables) return E_NOTIMPL;
+                if (decoration == 33 && words[i + 3] <= 2) bindings[target] = words[i + 3];
+                else if (decoration == 34 && words[i + 3] == 0) set0.insert(target);
+                else return E_NOTIMPL;
+            }
             if (decoration == 11 || decoration == 30) { // BuiltIn / Location
                 if (n != 4) return E_INVALIDARG;
                 const uint32_t value = words[i + 3];
                 if (vertex && decoration == 11 && (value == 42 || value == 43)) // VertexIndex / InstanceIndex
                     supported_inputs.insert(target);
-                else if (position_input && decoration == 30 && value == 0 && !position_id)
-                    position_id = target;
-                else if ((vertex && decoration == 11 && value == 0) || // Position
-                         (!vertex && decoration == 30 && value == 0)) // SV_Target0
+                else if (decoration == 30 && (value == 0 || (vertex && vertex_input_count == 2 && value == 1))) {
+                    if (!locations.emplace(target, value).second) return E_NOTIMPL;
+                } else if (vertex && decoration == 11 && value == 0) // Position
                     supported_outputs.insert(target);
                 else return E_NOTIMPL;
             }
         } else if (opcode == 59) { // OpVariable
             if (n < 4) return E_INVALIDARG;
             const uint32_t id = words[i + 2], storage = words[i + 3];
+            const auto type = types[words[i + 1]];
+            const auto location = locations.find(id);
+            const bool location0 = location != locations.end() && location->second == 0;
+            if (location != locations.end() && !location0 && storage != 1) return E_NOTIMPL;
             if (storage == 1) { // Input
-                if (position_input && position_id && position_id == id) {
-                    if (!position_pointers.count(words[i + 1])) return E_NOTIMPL;
-                    has_position_input = true;
+                if (vertex && location != locations.end()) {
+                    const uint32_t bit = 1u << location->second;
+                    if (location->second >= vertex_input_count || (vertex_input_mask & bit) ||
+                        (type != Type::vec2 && type != Type::vec4)) return E_NOTIMPL;
+                    vertex_input_mask |= bit;
+                } else if (!vertex && location0 && !interface_info.varying && type == Type::vec4) {
+                    interface_info.varying = true;
                 } else if (!supported_inputs.count(id)) return E_NOTIMPL;
             } else if (storage == 3) { // Output
-                if (!supported_outputs.count(id) || has_output) return E_NOTIMPL;
-                has_output = true;
+                if (vertex && location0 && !interface_info.varying && type == Type::vec4)
+                    interface_info.varying = true;
+                else if ((supported_outputs.count(id) || (!vertex && location0)) && !has_output)
+                    has_output = true;
+                else return E_NOTIMPL;
+            } else if (storage == 0 || storage == 12) { // UniformConstant or StorageBuffer
+                const auto it = bindings.find(id);
+                if (!set0.count(id) || it == bindings.end()) return E_NOTIMPL;
+                const bool image = storage == 0 && it->second == 0 && type == Type::images;
+                const bool sampler = storage == 0 && it->second == 1 && type == Type::samplers;
+                const bool map = storage == 12 && it->second == 2 && type == Type::map_buffer;
+                if (!image && !sampler && !map) return E_NOTIMPL;
+                interface_info.reads_tables = true;
             } else if (storage != 6 && storage != 7 && storage != 9) {
-                return E_NOTIMPL; // Only Private, Function and PushConstant require no bound descriptor.
+                return E_NOTIMPL;
             }
         } else if (opcode == 15) { // OpEntryPoint
             if (entry || n < 5 || words[i + 1] != (stage == VK_SHADER_STAGE_VERTEX_BIT ? 0u : 4u) ||
@@ -1450,7 +1702,7 @@ HRESULT translated_words(OfflineShaderLookup& lookup, D3D12_SHADER_BYTECODE code
         i += n;
     }
     if (!entry) return E_INVALIDARG;
-    return has_output && has_position_input == position_input ? S_OK : E_NOTIMPL;
+    return has_output && vertex_input_mask == (1u << vertex_input_count) - 1 ? S_OK : E_NOTIMPL;
 }
 
 class GraphicsPipeline final
@@ -1474,6 +1726,7 @@ public:
     VkPipeline pipeline = VK_NULL_HANDLE;
     UINT vertex_fetch_bytes = 0;
     bool robust_vertex_fetch = false;
+    UINT required_tables = 0;
 };
 
 HRESULT create_triangle_pipeline(DeviceState& state, IUnknown* owner, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d,
@@ -1484,7 +1737,7 @@ HRESULT create_triangle_pipeline(DeviceState& state, IUnknown* owner, const D3D1
     const auto& b = d.BlendState.RenderTarget[0];
     if (d.PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE || d.NumRenderTargets != 1 ||
         d.RTVFormats[0] != DXGI_FORMAT_R8G8B8A8_UNORM || d.DSVFormat != DXGI_FORMAT_UNKNOWN ||
-        d.SampleDesc.Count != 1 || d.SampleDesc.Quality || d.InputLayout.NumElements > 1 || d.GS.BytecodeLength ||
+        d.SampleDesc.Count != 1 || d.SampleDesc.Quality || d.InputLayout.NumElements > 2 || d.GS.BytecodeLength ||
         d.HS.BytecodeLength || d.DS.BytecodeLength || d.StreamOutput.NumEntries || d.StreamOutput.NumStrides ||
         d.IBStripCutValue != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED || d.NodeMask > 1 || d.Flags ||
         d.CachedPSO.CachedBlobSizeInBytes || r.FillMode != D3D12_FILL_MODE_SOLID || r.CullMode != D3D12_CULL_MODE_NONE ||
@@ -1493,25 +1746,50 @@ HRESULT create_triangle_pipeline(DeviceState& state, IUnknown* owner, const D3D1
         d.DepthStencilState.DepthEnable || d.DepthStencilState.StencilEnable || d.BlendState.AlphaToCoverageEnable ||
         d.BlendState.IndependentBlendEnable || b.BlendEnable || b.LogicOpEnable || (b.RenderTargetWriteMask & ~15))
         return E_NOTIMPL;
-    const bool position_input = d.InputLayout.NumElements == 1;
-    VkVertexInputAttributeDescription attribute{0, 0, VK_FORMAT_R32G32_SFLOAT, 0};
-    if (position_input) {
+    const UINT attribute_count = d.InputLayout.NumElements;
+    std::array<VkVertexInputAttributeDescription, 2> attributes{};
+    UINT fetch_bytes = 0;
+    if (attribute_count) {
         if (!d.InputLayout.pInputElementDescs || !root->allows_input_layout()) return E_INVALIDARG;
-        const auto& element = d.InputLayout.pInputElementDescs[0];
-        if (!element.SemanticName) return E_INVALIDARG;
-        if (_stricmp(element.SemanticName, "POSITION") || element.SemanticIndex || element.InputSlot ||
-            element.Format != DXGI_FORMAT_R32G32_FLOAT ||
-            element.InputSlotClass != D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA || element.InstanceDataStepRate)
-            return E_NOTIMPL;
-        attribute.offset = element.AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT ? 0 : element.AlignedByteOffset;
-        if (attribute.offset % 4 || attribute.offset > 2048 - 8) return E_NOTIMPL;
+        constexpr UINT attribute_bytes = 2 * sizeof(float);
+        bool has_position = false, has_texcoord = false;
+        UINT next_offset = 0;
+        for (UINT i = 0; i < attribute_count; ++i) {
+            const auto& element = d.InputLayout.pInputElementDescs[i];
+            if (!element.SemanticName) return E_INVALIDARG;
+            const bool position = _stricmp(element.SemanticName, "POSITION") == 0;
+            if ((!position && (attribute_count != 2 || _stricmp(element.SemanticName, "TEXCOORD"))) ||
+                element.SemanticIndex || element.InputSlot || element.Format != DXGI_FORMAT_R32G32_FLOAT ||
+                element.InputSlotClass != D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA || element.InstanceDataStepRate)
+                return E_NOTIMPL;
+            bool& seen = position ? has_position : has_texcoord;
+            if (seen) return E_NOTIMPL;
+            seen = true;
+            // Both attributes have four-byte component alignment, which the preceding end already satisfies.
+            const UINT offset = element.AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT
+                ? next_offset : element.AlignedByteOffset;
+            if (offset % 4 || offset > 2048 - attribute_bytes)
+                return E_NOTIMPL;
+            attributes[i] = {0, 0, VK_FORMAT_R32G32_SFLOAT, offset};
+            next_offset = offset + attribute_bytes;
+            fetch_bytes = (std::max)(fetch_bytes, next_offset);
+        }
     }
     std::vector<uint32_t> words[2];
     constexpr VkShaderStageFlagBits stages[]{VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
-    HRESULT hr = translated_words(state.shaders, d.VS, stages[0], position_input, words[0]);
+    const UINT vertex_tables = root->visible_tables(rootsig::Visibility::Vertex);
+    const UINT pixel_tables = root->visible_tables(rootsig::Visibility::Pixel);
+    GraphicsShaderInterface vs_interface{}, ps_interface{};
+    HRESULT hr = translated_words(state.shaders, d.VS, stages[0], attribute_count, vertex_tables != 0, vs_interface, words[0]);
     if (FAILED(hr)) return hr;
-    hr = translated_words(state.shaders, d.PS, stages[1], false, words[1]);
+    // Single POSITION0 already uses location zero for both indexed guest blobs and the host envelope.
+    if (attribute_count == 2) {
+        hr = apply_vertex_signature(d.VS, d.InputLayout, attributes);
+        if (FAILED(hr)) return hr;
+    }
+    hr = translated_words(state.shaders, d.PS, stages[1], 0, pixel_tables != 0, ps_interface, words[1]);
     if (FAILED(hr)) return hr;
+    if (ps_interface.varying && !vs_interface.varying) return E_NOTIMPL;
     VkDevice dev = state.info.device;
     const auto proc = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
         state.info.get_instance_proc(state.info.instance, "vkGetDeviceProcAddr"));
@@ -1522,6 +1800,10 @@ HRESULT create_triangle_pipeline(DeviceState& state, IUnknown* owner, const D3D1
     auto drop_pipeline = reinterpret_cast<PFN_vkDestroyPipeline>(proc(dev, "vkDestroyPipeline"));
     if (!make_module || !drop_module || !make_pipeline || !drop_pipeline) return E_NOTIMPL;
     auto* object = new GraphicsPipeline(dev, drop_pipeline, root, owner);
+    // Physical loads can compute a table address dynamically. Require every table visible to the
+    // consuming stage until the translator supplies per-parameter usage, including across PSO changes.
+    object->required_tables = (vs_interface.reads_tables ? vertex_tables : 0) |
+                              (ps_interface.reads_tables ? pixel_tables : 0);
     VkPipelineShaderStageCreateInfo shader[2]{};
     VkResult result = VK_SUCCESS;
     for (size_t i = 0; i < 2; ++i) {
@@ -1537,11 +1819,12 @@ HRESULT create_triangle_pipeline(DeviceState& state, IUnknown* owner, const D3D1
     if (result == VK_SUCCESS) {
         VkPipelineVertexInputStateCreateInfo input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         const VkVertexInputBindingDescription binding{0, 0, VK_VERTEX_INPUT_RATE_VERTEX};
-        if (position_input) {
-            input.vertexBindingDescriptionCount = input.vertexAttributeDescriptionCount = 1;
+        if (attribute_count) {
+            input.vertexBindingDescriptionCount = 1;
+            input.vertexAttributeDescriptionCount = attribute_count;
             input.pVertexBindingDescriptions = &binding;
-            input.pVertexAttributeDescriptions = &attribute;
-            object->vertex_fetch_bytes = attribute.offset + 8;
+            input.pVertexAttributeDescriptions = attributes.data();
+            object->vertex_fetch_bytes = fetch_bytes;
             object->robust_vertex_fetch = state.info.robust_buffer_access2;
         }
         VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -1563,7 +1846,7 @@ HRESULT create_triangle_pipeline(DeviceState& state, IUnknown* owner, const D3D1
         constexpr VkDynamicState dynamic_states[]{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
                                                   VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE};
         VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-        dynamic.dynamicStateCount = position_input ? 3 : 2;
+        dynamic.dynamicStateCount = attribute_count ? 3 : 2;
         dynamic.pDynamicStates = dynamic_states;
         const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
         VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
@@ -1701,6 +1984,7 @@ public:
             state_.sampler_entries.clear();
             state_.bindless.reset();
         }
+        if (state_.arena_buffer) state_.destroy_descriptor_arena();
         state_.context.reset();
         if (owned_.device) owned_.destroy_device(owned_.device, nullptr);
         if (owned_.instance) owned_.destroy_instance(owned_.instance, nullptr);
@@ -1837,25 +2121,39 @@ public:
             if (signature.version == rootsig::Version::V1_2 || !signature.static_samplers.empty() ||
                 (signature.flags & ~uint32_t{D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT}) != 0)
                 return E_NOTIMPL;
-            uint32_t constant_count = 0;
-            for (size_t i = 0; i < signature.params.size(); ++i) {
-                const auto& parameter = signature.params[i];
-                if (parameter.type != rootsig::ParamType::Constants) return E_NOTIMPL;
-                if (!parameter.num_values || parameter.num_values > rootsig::kMaxD3d12Cost - constant_count)
-                    return E_INVALIDARG;
-                constant_count += parameter.num_values;
-                using Visibility = rootsig::Visibility;
+            using Visibility = rootsig::Visibility;
+            struct RegisterRange { UINT type, space, first; UINT64 end; Visibility visibility; };
+            std::vector<RegisterRange> registers;
+            auto add_registers = [&](UINT type, UINT space, UINT first, UINT count, Visibility visibility) {
+                const UINT64 end = UINT64(first) + count;
+                if (end > UINT64(UINT_MAX) + 1) return false;
+                for (const auto& r : registers)
+                    if (type == r.type && space == r.space && first < r.end && r.first < end &&
+                        (visibility == r.visibility || visibility == Visibility::All || r.visibility == Visibility::All))
+                        return false;
+                registers.push_back({type, space, first, end, visibility});
+                return true;
+            };
+            UINT cost = 0;
+            for (const auto& parameter : signature.params) {
                 if (parameter.visibility != Visibility::All && parameter.visibility != Visibility::Vertex &&
                     parameter.visibility != Visibility::Pixel)
                     return E_NOTIMPL;
-                for (size_t j = 0; j < i; ++j) {
-                    const auto& earlier = signature.params[j];
-                    if (earlier.shader_register == parameter.shader_register &&
-                        earlier.register_space == parameter.register_space &&
-                        (earlier.visibility == parameter.visibility || earlier.visibility == Visibility::All ||
-                         parameter.visibility == Visibility::All))
+                if (parameter.type == rootsig::ParamType::Constants) {
+                    if (!parameter.num_values || !add_registers(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, parameter.register_space,
+                                                                 parameter.shader_register, 1, parameter.visibility))
                         return E_INVALIDARG;
-                }
+                } else if (parameter.type == rootsig::ParamType::Table) {
+                    if (!state_.info.graphics_descriptor_tables) return E_NOTIMPL;
+                    GraphicsRootTable table{};
+                    if (const HRESULT hr = describe_table(parameter, table); FAILED(hr)) return hr;
+                    for (const auto& range : parameter.ranges)
+                        if (!add_registers(range.range_type, range.register_space, range.base_shader_register,
+                                           range.num_descriptors, parameter.visibility)) return E_INVALIDARG;
+                } else return E_NOTIMPL;
+                const UINT words = rootsig::param_cost(parameter.type, parameter.num_values);
+                if (words > rootsig::kMaxD3d12Cost - cost) return E_INVALIDARG;
+                cost += words;
             }
             auto packing = rootsig::pack(signature);
             if (!packing.ok) return E_NOTIMPL;
@@ -1881,10 +2179,18 @@ public:
         constexpr auto method = "ID3D12Device::CreateDescriptorHeap";
         if (!out) return d3d12_trace::result(method, E_POINTER);
         *out = nullptr;
-        if (!desc || !desc->NumDescriptors) return d3d12_trace::result(method, E_INVALIDARG);
-        auto* heap = new DescriptorHeap(*desc);
-        heap->attach_device(identity());
-        return d3d12_trace::result(method, hand_out(heap, riid, out));
+        if (!desc || !desc->NumDescriptors || UINT(desc->Type) >= D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES ||
+            (desc->Flags != D3D12_DESCRIPTOR_HEAP_FLAG_NONE &&
+             (desc->Flags != D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE || desc->Type > D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)))
+            return d3d12_trace::result(method, E_INVALIDARG);
+        try {
+            auto heap = std::make_unique<DescriptorHeap>(state_, identity(), *desc);
+            if (!heap->create()) return d3d12_trace::result(method, E_OUTOFMEMORY);
+            heap->attach_device(identity());
+            return d3d12_trace::result(method, hand_out(heap.release(), riid, out));
+        } catch (const std::bad_alloc&) {
+            return d3d12_trace::result(method, E_OUTOFMEMORY);
+        }
     }
 
     HRESULT STDMETHODCALLTYPE CreateQueryHeap(const D3D12_QUERY_HEAP_DESC* desc, REFIID riid, void** out) override {
@@ -3255,19 +3561,33 @@ std::vector<uint32_t> translated_shader_blob(const std::vector<uint32_t>& words,
 }
 
 bool graphics_pipeline_binding(ID3D12PipelineState* state, IUnknown* device, VkPipeline& pipeline,
-                               ID3D12RootSignature*& root, UINT& vertex_fetch_bytes, bool& robust_vertex_fetch) {
+                               ID3D12RootSignature*& root, UINT& vertex_fetch_bytes, bool& robust_vertex_fetch,
+                               UINT& required_tables) {
     auto* pso = GraphicsPipeline::from<GraphicsPipeline>(state);
     if (!pso || pso->owner != device) return false;
     pipeline = pso->pipeline;
     root = pso->root_;
     vertex_fetch_bytes = pso->vertex_fetch_bytes;
     robust_vertex_fetch = pso->robust_vertex_fetch;
+    required_tables = pso->required_tables;
     return true;
 }
 
 bool graphics_root_constant_range(ID3D12RootSignature* root, UINT parameter, UINT& first_word, UINT& word_count) {
     auto* impl = RootSignature::from<RootSignature>(root);
     return impl && impl->constants(parameter, first_word, word_count);
+}
+
+bool graphics_root_table(ID3D12RootSignature* root, UINT parameter, GraphicsRootTable& table) {
+    auto* impl = RootSignature::from<RootSignature>(root);
+    return impl && impl->table(parameter, table);
+}
+
+bool graphics_descriptor_heap(ID3D12DescriptorHeap* heap, IUnknown* device, GraphicsDescriptorHeap& binding) {
+    if (!heap) return false;
+    if (auto* real = d3d12_xs::heap_proxy_real_heap(heap)) heap = real;
+    auto* impl = DescriptorHeap::from<DescriptorHeap>(heap);
+    return impl && impl->binding(device, binding);
 }
 
 VkPipelineLayout root_signature_pipeline_layout(ID3D12RootSignature* signature) {
@@ -3413,6 +3733,8 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out) {
                     chosen12.descriptorBindingStorageImageUpdateAfterBind &&
                     chosen12.descriptorBindingStorageBufferUpdateAfterBind;
     info.bindless_partially_bound = info.bindless && chosen12.descriptorBindingPartiallyBound;
+    info.graphics_descriptor_tables = info.bindless && chosen12.bufferDeviceAddress && chosen_features.shaderInt64;
+    enable12.bufferDeviceAddress = info.graphics_descriptor_tables;
     info.sampler_anisotropy = chosen_features.samplerAnisotropy;
     info.sampler_mirror_clamp_to_edge = chosen12.samplerMirrorClampToEdge;
     enable12.runtimeDescriptorArray = info.bindless;
@@ -3433,6 +3755,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out) {
     enable.textureCompressionBC = chosen_bc ? VK_TRUE : VK_FALSE;  // the game's textures are BC1-7
     enable.shaderSampledImageArrayDynamicIndexing = info.bindless;
     enable.shaderStorageImageArrayDynamicIndexing = info.bindless;
+    enable.shaderInt64 = info.graphics_descriptor_tables;
     enable.samplerAnisotropy = info.sampler_anisotropy;
     enable.occlusionQueryPrecise = chosen_features.occlusionQueryPrecise;  // exact D3D12 occlusion counts
     enable.pipelineStatisticsQuery = chosen_features.pipelineStatisticsQuery;

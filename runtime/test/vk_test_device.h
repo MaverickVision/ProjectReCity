@@ -60,6 +60,7 @@ public:
     bool validation = false;
     bool bc = false;  // textureCompressionBC enabled
     bool bindless = false;         // the features the bindless set 0 needs are enabled
+    bool graphics_descriptor_tables = false;  // translated shaders can load descriptor words by address
     bool partially_bound = false;  // and its slots can stay empty
     bool image_view_min_lod = false;
     bool conditional_rendering = false;  // VK_EXT_conditional_rendering enabled, where available
@@ -256,6 +257,8 @@ public:
                    features12.descriptorBindingStorageImageUpdateAfterBind &&
                    features12.descriptorBindingStorageBufferUpdateAfterBind;
         partially_bound = bindless && features12.descriptorBindingPartiallyBound;
+        graphics_descriptor_tables = bindless && features12.bufferDeviceAddress && features.features.shaderInt64;
+        enable12.bufferDeviceAddress = graphics_descriptor_tables;
         enable12.runtimeDescriptorArray = bindless;
         enable12.descriptorBindingSampledImageUpdateAfterBind = bindless;
         enable12.descriptorBindingStorageImageUpdateAfterBind = bindless;
@@ -268,6 +271,7 @@ public:
         queue_info.queueCount = 1;
         queue_info.pQueuePriorities = &priority;
         VkPhysicalDeviceFeatures enable{};
+        enable.shaderInt64 = graphics_descriptor_tables;
         enable.textureCompressionBC = features.features.textureCompressionBC;  // BC uploads, where available
         bc = features.features.textureCompressionBC == VK_TRUE;
         enable.shaderSampledImageArrayDynamicIndexing = bindless;

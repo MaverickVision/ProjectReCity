@@ -336,8 +336,58 @@ What is implemented (all of it testable without the game):
   the inner device, so `GetDevice` always returns the Xbox-ABI object. All D3D12 queues share one graphics
   `VkQueue` behind a submit lock (question 12).
 
-Descriptors and the bindless set (milestone M2, without the pipelines that will bind the set), from the shader's
-side inwards:
+The graphics path supports finite SRV and sampler root tables on devices with bindless indexing,
+buffer device address and shaderInt64. Each indexed draw retains its selected heaps and table offsets.
+The translated pixel shader reads the T# and S# from mapped descriptor storage and uses set 0 for sampling.
+`d3d12_textured_quad` records two draws in one command list. It switches the 8×8 texture between draws,
+keeps the point-wrap sampler bound, and compares both 64×64 RGBA8 readbacks with native D3D12 on the
+same adapter and with an integer reference for nearest filtering and wrap.
+In `d3d12_heap_switch`, the second draw replaces both shader-visible heaps and rebinds both root tables at
+slot 1. The first pair selects texture A with point-wrap, the second selects texture B with point-clamp.
+Both samplers select the 8×8 mip with MinLOD 1. The 16×16 base mip contains a distinct solid color
+so a fallback point-clamp sampler at LOD 0 would be visible in the readback.
+`d3d12_separate_heap_switches` changes one heap at a time in one command list. Its five draws sample
+A/WRAP, B/WRAP, B/CLAMP, A/CLAMP and A/WRAP. The last two draws bind the original texture heap and then
+the original sampler heap. Each switch rebinds both root tables at slot 1. The test compares all five
+readbacks with native D3D12 and a CPU reference, counts changed pixels between adjacent frames, and
+directly compares the fifth readback with the first on each backend.
+`d3d12_batch_two_lists` records A/WRAP and B/CLAMP on two direct lists with separate allocators.
+Each list binds its own graphics state and heaps and copies the shared render target to its own readback
+buffer. One `ExecuteCommandLists(2, ...)` submits both lists in order. After the fence completes, the
+test compares each readback with native D3D12 on the same adapter and with the CPU reference.
+`d3d12_reverse_batch` records A/WRAP first and B/CLAMP second after a separate texture upload.
+It submits the closed lists as `[B, A]`, then reuses them as `[A, B]` for the control. Both lists start
+and finish with the shared target in COPY_SOURCE. After each batch a separate copy reads the final target.
+Its pixels must match A in reverse order and B in forward order. For each order the tests compare both
+draw snapshots and the independent final surface pixel by pixel with native D3D12 and the CPU model.
+
+`d3d12_split_submits` sends each draw in its own `ExecuteCommandLists(1)` call on the same DIRECT
+queue. A third, copy-only list captures the shared surface, then the test signals and waits for one fence.
+`d3d12_gated_submits` holds those submissions behind a GPU wait and reads the pending final fence
+before releasing the gate. `d3d12_queue_handoff` sends the first draw to one DIRECT queue, signals a
+fence there, and queues a GPU wait for that value on a second DIRECT queue before the second draw.
+The CPU waits for completion after the final copy on the second queue.
+
+`d3d12_sample_previous_target` renders B/CLAMP, transitions that render target to a pixel shader
+resource, and samples it with WRAP on a second draw into a fresh target. It submits the two lists
+separately and waits once. The CPU computes the second image by sampling the expected first image.
+
+`d3d12_sample_across_queues` uses the same producer and consumer on two DIRECT queues.
+Q0 signals its fence after rendering B/CLAMP. Q1 waits on the GPU, samples that surface with WRAP,
+and signals completion after copying the second image. The CPU waits once at the end. The
+`d3d12_sample_across_queues_clamp` control changes the consumer sampler to CLAMP.
+`d3d12_feedback_ping_pong` runs four dependent draws on Q0 → Q1 → Q0 → Q1. It reuses the same two
+textures as alternating render targets and shader inputs and takes a separate readback for each draw.
+Every image is compared with native D3D12 on the same adapter and with the CPU sampling model.
+The test also inspects successful Vulkan submissions, since both logical queues share a `VkQueue`.
+It checks the semaphore and timeline value at every handoff and checks for host waits between the
+first draw submission and the final signal.
+
+`d3d12_textured_quad` also draws with a shared signature and leaves its SRV and sampler tables unset when the shaders
+read only root constants. For a stage that reads descriptors, the current PSO requires every table visible
+to that stage to be set.
+
+The bindless set contains the following components.
 - **`runtime/src/vulkan_bindless.h`**: set 0 itself, the twenty bindings the translator declares, with the array
   sizes `vk_pipeline_check` uses, and `DescriptorTable` (`runtime/src/descriptor_table.h`, section 5.1) behind
   binding 2. One set for the device. Details:
@@ -426,7 +476,8 @@ explicit index. An unindexed shader returns `HRESULT_FROM_WIN32(ERROR_NOT_FOUND)
 Host callers can also pass translated modules via `translated_shader_blob`.
 
 A direct command list snapshots the PSO, bound RTV, viewport, scissor and packed
-root constants on each `DrawInstanced`. The supported path uses vertex IDs or one POSITION0 input, one single-sample RGBA8 UNORM
+root constants on each `DrawInstanced`. The supported path uses vertex IDs or slot-0 float2 inputs
+(POSITION0 with optional TEXCOORD0), one single-sample RGBA8 UNORM
 target and a triangle list with solid fill, no culling, blending or depth. In `d3d12_triangle`, four draws
 update a pixel shader's color through both D3D12 root-constant setters. All 64 × 64 pixels of each draw,
 including the diagonal edge, are checked against equivalent native D3D12 on the same adapter. The fixture
@@ -440,11 +491,18 @@ still needs a capture from that path.
 
 `d3d12_vertex_buffer` instead supplies vertex positions from slot 0 as `R32G32_FLOAT`. The translated VS
 declares a float vector at location 0 and consumes the fetched (x, y, 0, 1). The host must pair this test
-layout with a translated shader whose D3D input signature assigns POSITION0 to register 0. The current
-SPIR-V envelope carries the location and type through the shader; guest semantic-name lookup is still open.
+layout with a translated shader whose D3D input signature assigns POSITION0 to register 0. The host
+SPIR-V envelope uses that convention. For two attributes the runtime uses the original DXBC input
+signature to match the layout's semantic name and index to each translated shader location.
 Each draw snapshots the address, size and stride from `IASetVertexBuffers`. Replay resolves the view on the
 owning device and binds its stride with `vkCmdBindVertexBuffers2`. The test switches between an upload buffer
 and a copied default-heap buffer on the same PSO. It compares both shapes to native D3D12 on the same adapter.
+
+`d3d12_vertex_uv` samples an asymmetric texture using TEXCOORD0 from the same vertex as POSITION0.
+The two float2 attributes begin at bytes 4 and 12 of a 24-byte vertex. The layout lists TEXCOORD first
+with explicit offsets. `d3d12_vertex_uv_append` appends TEXCOORD after POSITION in the layout and uses
+a VS with their signature registers reversed. Each test rotates only the four UV pairs in the second
+draw and compares both complete RGBA8 images against the CPU model and native D3D12.
 
 `d3d12_indexed_draw` binds R16_UINT and R32_UINT index views with nonzero byte offsets, starts partway
 through each view and adds a signed base vertex. The command list snapshots the index view per draw.

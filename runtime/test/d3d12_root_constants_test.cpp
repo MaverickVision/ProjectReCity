@@ -60,6 +60,7 @@ int main() {
     info.max_push_constants_size = push_bytes;
     info.bindless = d.bindless;
     info.bindless_partially_bound = d.partially_bound;
+    info.graphics_descriptor_tables = d.graphics_descriptor_tables;
     info.texture_compression_bc = d.bc;
     ComPtr<ID3D12Device> inner;
     EXPECT(rt::d3d12::create_vulkan_device(info, IID_PPV_ARGS(&inner)) == S_OK && inner);
@@ -71,9 +72,15 @@ int main() {
     ComPtr<ID3D12RootSignature> root;
     EXPECT(device->CreateRootSignature(0, blob->GetBufferPointer(), 4, IID_PPV_ARGS(&root)) == E_INVALIDARG);
     EXPECT(!root);
-    EXPECT(device->CreateRootSignature(0, table_blob->GetBufferPointer(), table_blob->GetBufferSize(),
-                                        IID_PPV_ARGS(&root)) == E_NOTIMPL);
-    EXPECT(!root);
+    const HRESULT table_result = device->CreateRootSignature(0, table_blob->GetBufferPointer(),
+                                                              table_blob->GetBufferSize(), IID_PPV_ARGS(&root));
+    if (d.graphics_descriptor_tables) {
+        EXPECT(table_result == S_OK && root);
+        EXPECT(rt::d3d12::root_signature_pipeline_layout(root.Get()) != VK_NULL_HANDLE);
+        root.Reset();
+    } else {
+        EXPECT(table_result == E_NOTIMPL && !root);
+    }
 
     const HRESULT result = device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
                                                         IID_PPV_ARGS(&root));

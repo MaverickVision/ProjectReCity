@@ -378,6 +378,9 @@ struct GraphicsDraw {
     std::uint32_t vertices = 0, instances = 0, first_vertex = 0, first_instance = 0;
     VertexBufferView vertex_buffer{};
     std::optional<IndexedDraw> indexed{};
+    std::uintptr_t descriptor_set = 0;
+    std::array<std::shared_ptr<void>, 2> heap_owners{};
+    std::uint32_t pipeline_color_format = 0;  // VkFormat; legacy draw producers use RGBA8_UNORM.
 };
 
 struct ClearRenderTarget {

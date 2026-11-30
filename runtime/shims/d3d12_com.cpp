@@ -91,7 +91,40 @@ public:
         if (root_.get() != root) {
             root_ = retain(root);
             constants_.clear();
+            tables_set_ = 0;
         }
+    }
+
+    void STDMETHODCALLTYPE SetDescriptorHeaps(UINT count, ID3D12DescriptorHeap* const* heaps) override {
+        d3d12_trace::record("ID3D12GraphicsCommandList::SetDescriptorHeaps");
+        if (!graphics_recording() || count > heaps_.size() || (count && !heaps)) return check_graphics(false);
+        decltype(heaps_) next{};
+        decltype(heap_bindings_) bindings{};
+        for (UINT i = 0; i < count; ++i) {
+            GraphicsDescriptorHeap binding{};
+            if (!graphics_descriptor_heap(heaps[i], owner_, binding) || UINT(binding.type) >= next.size() ||
+                next[binding.type]) return check_graphics(false);
+            next[binding.type] = retain(heaps[i]);
+            bindings[binding.type] = binding;
+        }
+        if (next != heaps_) tables_set_ = 0;
+        heaps_ = std::move(next);
+        heap_bindings_ = bindings;
+    }
+
+    void STDMETHODCALLTYPE SetGraphicsRootDescriptorTable(UINT index, D3D12_GPU_DESCRIPTOR_HANDLE handle) override {
+        d3d12_trace::record("ID3D12GraphicsCommandList::SetGraphicsRootDescriptorTable");
+        GraphicsRootTable table{};
+        if (!graphics_recording() || !graphics_root_table(root_.get(), index, table)) return check_graphics(false);
+        const auto& heap = heap_bindings_[table.heap_type];
+        if (!heap.start || handle.ptr < heap.start) return check_graphics(false);
+        const UINT64 offset = handle.ptr - heap.start;
+        if (offset % kDescriptorSize || offset >= heap.size ||
+            UINT64(table.descriptors) * kDescriptorSize > heap.size - offset) return check_graphics(false);
+        if (constants_.size() < table.first_word + 2) constants_.resize(table.first_word + 2);
+        constants_[table.first_word] = UINT(handle.ptr);
+        constants_[table.first_word + 1] = UINT(handle.ptr >> 32);
+        tables_set_ |= 1u << index;
     }
 
     void STDMETHODCALLTYPE SetGraphicsRoot32BitConstant(UINT index, UINT value, UINT offset) override {
@@ -108,7 +141,7 @@ public:
     }
     bool bind_pipeline(ID3D12PipelineState* state) {
         if (!graphics_recording() || !graphics_pipeline_binding(state, owner_, pipeline_, pipeline_root_,
-                                                                vertex_fetch_bytes_, robust_vertex_fetch_))
+                                                                vertex_fetch_bytes_, robust_vertex_fetch_, tables_required_))
             return false;
         pipeline_owner_ = retain(state);
         return true;
@@ -208,6 +241,9 @@ public:
         stencil_ref_set_ = false;
         root_.reset();
         constants_.clear();
+        heaps_ = {};
+        heap_bindings_ = {};
+        tables_required_ = tables_set_ = 0;
         pipeline_owner_.reset();
         vertex_buffer_ = {};
         index_buffer_ = {};
@@ -588,10 +624,20 @@ private:
                 if (last * view.stride > view.size - vertex_fetch_bytes_) return check_graphics(false);
             }
         }
-        check_graphics(list_.draw({target_, reinterpret_cast<std::uintptr_t>(pipeline_),
+        if ((tables_set_ & tables_required_) != tables_required_) return check_graphics(false);
+        recity::GraphicsDraw draw{target_, reinterpret_cast<std::uintptr_t>(pipeline_),
                           reinterpret_cast<std::uintptr_t>(root_signature_pipeline_layout(root_.get())), pipeline_owner_,
                           viewport_, scissor_, constants_, vertices, instances, first_vertex, first_instance,
-                          vertex_fetch_bytes_ ? vertex_buffer_ : recity::VertexBufferView{}, indexed}));
+                          vertex_fetch_bytes_ ? vertex_buffer_ : recity::VertexBufferView{}, indexed};
+        if (tables_required_) {
+            const auto& heap = heaps_[0] ? heap_bindings_[0] : heap_bindings_[1];
+            draw.constants.resize(36); // s0..s31, heap_base, code_base
+            draw.constants[32] = UINT(heap.arena_base);
+            draw.constants[33] = UINT(heap.arena_base >> 32);
+            draw.descriptor_set = reinterpret_cast<std::uintptr_t>(heap.set);
+            draw.heap_owners = {heaps_[0], heaps_[1]};
+        }
+        check_graphics(list_.draw(std::move(draw)));
     }
     void set_constants(UINT index, UINT count, const void* values, UINT offset) {
         UINT first = 0, size = 0;
@@ -613,6 +659,9 @@ private:
     UINT vertex_fetch_bytes_ = 0;
     bool robust_vertex_fetch_ = false;
     std::vector<std::uint32_t> constants_;
+    std::array<std::shared_ptr<ID3D12DescriptorHeap>, 2> heaps_{};
+    std::array<GraphicsDescriptorHeap, 2> heap_bindings_{};
+    UINT tables_required_ = 0, tables_set_ = 0;
     D3D12_PRIMITIVE_TOPOLOGY topology_ = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     recity::TargetView target_{};
     std::array<float, 6> viewport_{};

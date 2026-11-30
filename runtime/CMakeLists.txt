@@ -635,38 +635,72 @@ if(TARGET Vulkan::Headers)
       set(triangle_vs "${triangle_dir}/spirv/vs_root_triangle.spv")
       set(vertex_buffer_vs "${triangle_dir}/spirv/vs_vertex_buffer.spv")
       set(triangle_ps "${triangle_dir}/spirv/ps_root_triangle.spv")
-      set(bgra_ps "${triangle_dir}/spirv/ps_lookup_bgra.spv")
+      set(draw_fixtures vs_root_triangle ps_root_triangle vs_vertex_buffer ps_lookup_bgra vs_textured_quad vs_vertex_uv vs_uv_first ps_textured_quad)
       set(shader_dir "${CMAKE_CURRENT_SOURCE_DIR}/test/shaders")
       set(tool_dir "${CMAKE_CURRENT_SOURCE_DIR}/../tools")
+      set(lookup_dxbc "${triangle_dir}/dxbc")
+      set(draw_asm)
+      set(draw_spirv)
+      set(draw_dxbc)
+      foreach(fixture IN LISTS draw_fixtures)
+        list(APPEND draw_asm "${shader_dir}/${fixture}.asm")
+        list(APPEND draw_spirv "${triangle_dir}/spirv/${fixture}.spv")
+        list(APPEND draw_dxbc "${lookup_dxbc}/${fixture}.dxbc")
+      endforeach()
       get_filename_component(as_dir "${RECITY_SPIRV_AS}" DIRECTORY)
       get_filename_component(val_dir "${RECITY_SPIRV_VAL}" DIRECTORY)
-      add_custom_command(OUTPUT "${triangle_vs}" "${triangle_ps}" "${vertex_buffer_vs}" "${bgra_ps}"
+      add_custom_command(OUTPUT ${draw_spirv}
         COMMAND "${CMAKE_COMMAND}" -E env "LLVM_MC=${triangle_mc}" "PATH=${as_dir};${val_dir};$ENV{PATH}"
                 "$<TARGET_FILE:Python3::Interpreter>" -I "${shader_dir}/build.py" "${triangle_dir}"
-                vs_root_triangle ps_root_triangle vs_vertex_buffer ps_lookup_bgra
-        DEPENDS "${shader_dir}/vs_root_triangle.asm" "${shader_dir}/ps_root_triangle.asm" "${shader_dir}/vs_vertex_buffer.asm"
-                "${shader_dir}/ps_lookup_bgra.asm" "${shader_dir}/build.py" "${shader_dir}/compute_fixture.py" "${tool_dir}/mc_command.py"
+                ${draw_fixtures}
+        DEPENDS ${draw_asm} "${shader_dir}/build.py" "${shader_dir}/compute_fixture.py" "${tool_dir}/mc_command.py"
                 "${tool_dir}/rdna2spirv.py" "${tool_dir}/shader_ir.py" "${tool_dir}/spirv_stubs.py"
-        COMMENT "Translating and validating root-constant triangle shaders" VERBATIM)
-      target_sources(d3d12_triangle_test PRIVATE "${triangle_vs}" "${triangle_ps}" "${vertex_buffer_vs}" "${bgra_ps}")
+        COMMENT "Translating and validating graphics draw fixtures" VERBATIM)
+      target_sources(d3d12_triangle_test PRIVATE ${draw_spirv})
       add_test(NAME d3d12_triangle COMMAND d3d12_triangle_test "${triangle_vs}" "${triangle_ps}")
       add_test(NAME d3d12_vertex_buffer COMMAND d3d12_triangle_test "${vertex_buffer_vs}" "${triangle_ps}" --vertex-buffer)
       # Pair native DXBC references with independently assembled RDNA2 fixtures via the production index writer.
-      set(lookup_dxbc "${triangle_dir}/dxbc")
       set(lookup_index "${triangle_dir}/spirv/lookup.tsv")
       add_custom_command(OUTPUT "${lookup_index}"
-        BYPRODUCTS "${lookup_dxbc}/index.json" "${lookup_dxbc}/vs_root_triangle.dxbc" "${lookup_dxbc}/ps_root_triangle.dxbc"
-                   "${lookup_dxbc}/ps_lookup_bgra.dxbc" "${lookup_dxbc}/triangle_ps_unknown.dxbc" "${lookup_dxbc}/vs_vertex_buffer.dxbc"
+        BYPRODUCTS "${lookup_dxbc}/index.json" ${draw_dxbc} "${lookup_dxbc}/triangle_ps_unknown.dxbc"
         COMMAND d3d12_triangle_test --emit-dxbc "${lookup_dxbc}"
         COMMAND Python3::Interpreter -I "${tool_dir}/shader_lookup.py" "${lookup_dxbc}" "${triangle_dir}/spirv"
         DEPENDS d3d12_triangle_test "${tool_dir}/shader_lookup.py" "${tool_dir}/fssm_unpack.py"
-                "${triangle_vs}" "${triangle_ps}" "${bgra_ps}" "${vertex_buffer_vs}"
+                ${draw_spirv}
         COMMENT "Indexing original PSO shader bytecode for the triangle lookup test" VERBATIM)
       add_custom_target(d3d12_shader_lookup_fixture ALL DEPENDS "${lookup_index}")
       add_test(NAME d3d12_shader_lookup COMMAND d3d12_triangle_test --shader-lookup "${lookup_dxbc}")
       add_test(NAME d3d12_indexed_draw COMMAND d3d12_triangle_test --indexed "${lookup_dxbc}")
-      set_tests_properties(d3d12_shader_lookup d3d12_indexed_draw PROPERTIES ENVIRONMENT "RECITY_SHADER_INDEX=${lookup_index}")
+      add_test(NAME d3d12_textured_quad COMMAND d3d12_triangle_test --textured-quad "${lookup_dxbc}")
+      add_test(NAME d3d12_bptc_sampling COMMAND "$<TARGET_FILE:Python3::Interpreter>" -I
+               "${CMAKE_CURRENT_SOURCE_DIR}/../tests/run_bptc_gpu_sampling.py"
+               "$<TARGET_FILE:d3d12_triangle_test>" "${lookup_dxbc}")
+      set_tests_properties(d3d12_bptc_sampling PROPERTIES ENVIRONMENT "RECITY_SHADER_INDEX=${lookup_index}"
+                           SKIP_RETURN_CODE 77 TIMEOUT 180)
+      add_test(NAME d3d12_vertex_uv COMMAND d3d12_triangle_test --vertex-uv "${lookup_dxbc}")
+      add_test(NAME d3d12_vertex_uv_append COMMAND d3d12_triangle_test --vertex-uv-append "${lookup_dxbc}")
+      add_test(NAME d3d12_heap_switch COMMAND d3d12_triangle_test --heap-switch "${lookup_dxbc}")
+      add_test(NAME d3d12_separate_heap_switches COMMAND d3d12_triangle_test --separate-heap-switches "${lookup_dxbc}")
+      add_test(NAME d3d12_batch_two_lists COMMAND d3d12_triangle_test --batch-two-lists "${lookup_dxbc}")
+      add_test(NAME d3d12_reverse_batch COMMAND d3d12_triangle_test --reverse-batch "${lookup_dxbc}")
+      add_test(NAME d3d12_split_submits COMMAND d3d12_triangle_test --split-submits "${lookup_dxbc}")
+      add_test(NAME d3d12_gated_submits COMMAND d3d12_triangle_test --gated-submits "${lookup_dxbc}")
+      add_test(NAME d3d12_queue_handoff COMMAND d3d12_triangle_test --queue-handoff "${lookup_dxbc}")
+      add_test(NAME d3d12_sample_previous_target COMMAND d3d12_triangle_test --sample-previous-target "${lookup_dxbc}")
+      add_test(NAME d3d12_sample_across_queues COMMAND d3d12_triangle_test --sample-across-queues "${lookup_dxbc}")
+      add_test(NAME d3d12_sample_across_queues_clamp COMMAND d3d12_triangle_test --sample-across-queues-clamp "${lookup_dxbc}")
+      add_test(NAME d3d12_feedback_ping_pong COMMAND d3d12_triangle_test --feedback-ping-pong "${lookup_dxbc}")
+      set_tests_properties(d3d12_shader_lookup d3d12_indexed_draw d3d12_textured_quad d3d12_heap_switch
+                           d3d12_vertex_uv d3d12_vertex_uv_append
+                           d3d12_separate_heap_switches d3d12_batch_two_lists d3d12_reverse_batch
+                           d3d12_split_submits d3d12_gated_submits d3d12_queue_handoff d3d12_sample_previous_target
+                           d3d12_sample_across_queues d3d12_sample_across_queues_clamp d3d12_feedback_ping_pong
+                           PROPERTIES ENVIRONMENT "RECITY_SHADER_INDEX=${lookup_index}")
       set_tests_properties(d3d12_triangle d3d12_vertex_buffer d3d12_shader_lookup d3d12_indexed_draw
+                           d3d12_vertex_uv d3d12_vertex_uv_append
+                           d3d12_textured_quad d3d12_heap_switch d3d12_separate_heap_switches d3d12_batch_two_lists
+                           d3d12_reverse_batch d3d12_split_submits d3d12_gated_submits d3d12_queue_handoff d3d12_sample_previous_target
+                           d3d12_sample_across_queues d3d12_sample_across_queues_clamp d3d12_feedback_ping_pong
                            PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     else()
       message(STATUS "d3d12_triangle pixel test needs llvm-mc with AMDGPU, spirv-as and spirv-val")

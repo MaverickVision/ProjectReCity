@@ -66,6 +66,8 @@ struct VulkanDeviceInfo {
     bool image_view_min_lod = false;
     // The caller enabled robustBufferAccess2 on this logical device (indexed fetches from a strided VBV).
     bool robust_buffer_access2 = false;
+    // bufferDeviceAddress and shaderInt64 were enabled together with bindless descriptor indexing.
+    bool graphics_descriptor_tables = false;
 };
 
 // A Vulkan-backed ID3D12Device (PC ABI, up to ID3D12Device11) on caller-owned Vulkan objects, which must outlive
@@ -82,8 +84,24 @@ VkPipelineLayout root_signature_pipeline_layout(ID3D12RootSignature* signature);
 // A host-side envelope for offline translated SPIR-V. Its words are contiguous and contain no pointers.
 std::vector<std::uint32_t> translated_shader_blob(const std::vector<std::uint32_t>& words, VkShaderStageFlagBits stage);
 bool graphics_pipeline_binding(ID3D12PipelineState* state, IUnknown* device, VkPipeline& pipeline,
-                               ID3D12RootSignature*& root, UINT& vertex_fetch_bytes, bool& robust_vertex_fetch);
+                               ID3D12RootSignature*& root, UINT& vertex_fetch_bytes, bool& robust_vertex_fetch,
+                               UINT& required_tables);
 bool graphics_root_constant_range(ID3D12RootSignature* root, UINT parameter, UINT& first_word, UINT& word_count);
+inline constexpr UINT kDescriptorSize = 32;
+
+struct GraphicsRootTable {
+    UINT first_word;
+    D3D12_DESCRIPTOR_HEAP_TYPE heap_type;
+    UINT descriptors;
+};
+bool graphics_root_table(ID3D12RootSignature* root, UINT parameter, GraphicsRootTable& table);
+struct GraphicsDescriptorHeap {
+    D3D12_DESCRIPTOR_HEAP_TYPE type{};
+    UINT64 start = 0, size = 0;
+    VkDeviceAddress arena_base = 0;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+};
+bool graphics_descriptor_heap(ID3D12DescriptorHeap* heap, IUnknown* device, GraphicsDescriptorHeap& binding);
 
 // Tells a device from create_vulkan_device* that `outer` (the Xbox-ABI proxy that owns it) is what its children's
 // GetDevice must return. No reference is taken: the outer object owns the device.

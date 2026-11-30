@@ -632,6 +632,7 @@ struct ReplayFunctions {
     PFN_vkCmdBindVertexBuffers2 bind_vertex_buffers = nullptr;
     PFN_vkCmdBindIndexBuffer bind_index_buffer = nullptr;
     PFN_vkCmdDrawIndexed draw_indexed = nullptr;
+    PFN_vkCmdBindDescriptorSets bind_descriptor_sets = nullptr;
     std::array<uint32_t, 2> viewport_dimensions{};
     std::array<float, 2> viewport_bounds{};
     bool separate_depth_stencil_layouts = false;  // must match the LayoutTracker, if one is used
@@ -1295,7 +1296,8 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
         } else if (const auto* draw = std::get_if<GraphicsDraw>(&command)) {
             if (!vk.begin_rendering || !vk.end_rendering || !vk.image_view || !vk.bind_pipeline ||
                 !vk.push_constants || !vk.set_viewport || !vk.set_scissor ||
-                !draw->pipeline || !draw->layout) return ReplayResult::unsupported;
+                !draw->pipeline || !draw->layout || (draw->descriptor_set && !vk.bind_descriptor_sets))
+                return ReplayResult::unsupported;
             if (draw->indexed) {
                 // GPU indices can select vertices outside the declared VBV. Robustness2 yields format zeros.
                 if (draw->vertex_buffer.stride && !vk.robust_buffer_access2) return ReplayResult::unsupported;
@@ -1319,13 +1321,15 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                  v[0] < vk.viewport_bounds[0] || v[1] < vk.viewport_bounds[0] ||
                  double(v[0]) + v[2] > vk.viewport_bounds[1] || double(v[1]) + v[3] > vk.viewport_bounds[1]))
                 return ReplayResult::unsupported;
+            const auto pipeline_format = draw->pipeline_color_format
+                ? static_cast<VkFormat>(draw->pipeline_color_format) : VK_FORMAT_R8G8B8A8_UNORM;
             if (!p.binding.image || !p.binding.color_attachment || p.binding.samples != 1 ||
                 p.binding.volume || draw->target.layer_count != 1 ||
-                detail::color_view_format(p.binding, draw->target) != VK_FORMAT_R8G8B8A8_UNORM ||
+                detail::color_view_format(p.binding, draw->target) != pipeline_format ||
                 !detail::view_range(p.binding, draw->target, VK_IMAGE_ASPECT_COLOR_BIT, p.range))
                 return ReplayResult::unsupported;
             ResourceBinding view = p.binding;
-            view.format = VK_FORMAT_R8G8B8A8_UNORM;
+            view.format = pipeline_format;
             p.view = vk.image_view(view, p.range);
             if (!p.view) return ReplayResult::unsupported;
             p.rects = detail::clip(std::span<const Rect>(&draw->scissor, 1),
@@ -1638,6 +1642,11 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                 vk.begin_rendering(command_buffer, &info);
                 vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                  reinterpret_cast<VkPipeline>(draw->pipeline));
+                if (draw->descriptor_set) {
+                    const auto set = reinterpret_cast<VkDescriptorSet>(draw->descriptor_set);
+                    vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                            reinterpret_cast<VkPipelineLayout>(draw->layout), 0, 1, &set, 0, nullptr);
+                }
                 const auto& v = draw->viewport;
                 const VkViewport viewport{v[0], v[1] + v[3], v[2], -v[3], v[4], v[5]};
                 vk.set_viewport(command_buffer, 0, 1, &viewport);

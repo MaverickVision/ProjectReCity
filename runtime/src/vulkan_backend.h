@@ -29,7 +29,7 @@ struct VulkanDeviceFunctions {
     X(vkDestroySemaphore) X(vkGetSemaphoreCounterValue) X(vkWaitSemaphores) X(vkSignalSemaphore)               \
     X(vkCreateImageView) X(vkDestroyImageView) X(vkCmdPipelineBarrier) X(vkCmdPipelineBarrier2)                \
     X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers2) X(vkCmdPushConstants) X(vkCmdSetViewport) X(vkCmdSetScissor) \
-    X(vkCmdDraw) X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed)                                                  \
+    X(vkCmdDraw) X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) X(vkCmdBindDescriptorSets) X(vkGetBufferDeviceAddress) \
     X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdBeginRendering) X(vkCmdEndRendering)         \
     X(vkCmdClearAttachments) X(vkDeviceWaitIdle) X(vkCreateImage) X(vkDestroyImage)                         \
     X(vkGetImageMemoryRequirements) X(vkBindImageMemory) X(vkCreateBuffer) X(vkDestroyBuffer)                  \
@@ -76,6 +76,7 @@ public:
         replay_.clear_depth_stencil_image = vk.vkCmdClearDepthStencilImage;
         replay_.pipeline_barrier2 = vk.vkCmdPipelineBarrier2;
         replay_.bind_pipeline = vk.vkCmdBindPipeline;
+        replay_.bind_descriptor_sets = vk.vkCmdBindDescriptorSets;
         replay_.bind_vertex_buffers = vk.vkCmdBindVertexBuffers2;
         replay_.push_constants = vk.vkCmdPushConstants;
         replay_.set_viewport = vk.vkCmdSetViewport;
@@ -338,7 +339,12 @@ public:
     ReplayResult execute(std::span<const CommandList* const> lists) {
         std::lock_guard lock(context_.mutex_);
         std::vector<PreparedList> prepared(lists.size());
-        std::vector<std::shared_ptr<void>> pipelines;
+        std::vector<std::shared_ptr<void>> draw_objects;
+        std::array<const void*, 3> previous{};
+        auto keep = [&](size_t slot, const std::shared_ptr<void>& owner) {
+            if (owner && previous[slot] != owner.get()) draw_objects.push_back(owner);
+            previous[slot] = owner.get();
+        };
         LayoutTracker layouts(context_.tracker_.separate_depth_stencil_layouts());
         std::unordered_map<QueryPool*, QueryPool> queries;
         const auto resolve = [&](ResourceId id) {
@@ -352,10 +358,13 @@ public:
             for (auto& command : prepared[i].commands)
                 if (auto* heap = command.queries)
                     command.queries = &queries.try_emplace(heap, *heap).first->second;
-            for (const auto& command : lists[i]->commands())
-                if (const auto* draw = std::get_if<GraphicsDraw>(&command))
-                    if (pipelines.empty() || pipelines.back() != draw->pipeline_owner)
-                        pipelines.push_back(draw->pipeline_owner);
+            for (const auto& command : lists[i]->commands()) {
+                if (const auto* draw = std::get_if<GraphicsDraw>(&command)) {
+                    keep(0, draw->pipeline_owner);
+                    keep(1, draw->heap_owners[0]);
+                    keep(2, draw->heap_owners[1]);
+                }
+            }
         }
         auto* slot = acquire();
         if (!slot) return ReplayResult::unsupported;
@@ -382,7 +391,7 @@ public:
             layouts.commit_to(context_.tracker_);
             for (auto& [heap, recorded] : queries) heap->ended = std::move(recorded.ended);
             slot->ticket = submitted_;
-            slot->pipelines = std::move(pipelines);
+            slot->draw_objects = std::move(draw_objects);
         }
         if (context_.bindless_commit_) context_.bindless_commit_(submitted);
         return submitted ? ReplayResult::success : ReplayResult::unsupported;
@@ -407,7 +416,7 @@ private:
     struct BufferSlot {
         VkCommandBuffer buffer;
         std::uint64_t ticket;
-        std::vector<std::shared_ptr<void>> pipelines;
+        std::vector<std::shared_ptr<void>> draw_objects;
     };
 
     BufferSlot* acquire() {
@@ -417,7 +426,7 @@ private:
         for (auto& slot : buffers_) {
             if (slot.ticket > done) continue;
             if (context_.vk.vkResetCommandBuffer(slot.buffer, 0) != VK_SUCCESS) return nullptr;
-            slot.pipelines.clear();
+            slot.draw_objects.clear();
             slot.ticket = 0;
             return &slot;
         }
