@@ -60,11 +60,9 @@ MAX_OUTPUT = 256 * 1024 * 1024
 MAX_TEXTURES = 250_000
 ETPF_VERSION = 634
 
-# DXGI format -> element bytes, as RageTextureDecoder.ElementBytes. DXGI 11
-# (R16G16B16A16_UNORM) is 8 bytes but is left out here as well: its uncompressed
-# tiling has not been validated, so `scan` reports it as a format gap.
+# DXGI format -> element bytes, as RageTextureDecoder.ElementBytes.
 ELEMENT_BYTES = {
-    2: 16, 3: 16, 4: 16, 6: 12, 7: 12, 8: 12, 10: 8, 12: 8, 13: 8, 14: 8,
+    2: 16, 3: 16, 4: 16, 6: 12, 7: 12, 8: 12, 10: 8, 11: 8, 12: 8, 13: 8, 14: 8,
     16: 8, 17: 8, 18: 8, 24: 4, 25: 4, 26: 4, 28: 4, 29: 4, 30: 4, 31: 4, 32: 4,
     34: 4, 35: 4, 36: 4, 37: 4, 38: 4, 41: 4, 42: 4, 43: 4, 49: 2, 50: 2, 51: 2,
     52: 2, 54: 2, 56: 2, 57: 2, 58: 2, 59: 2, 61: 1, 62: 1, 63: 1, 64: 1, 65: 1,
@@ -202,8 +200,15 @@ def element_bytes(fmt):
 def surface_layout(width, height, fmt, mips, tile=4096):
     """AMD Gfx10 surface layout: standalone mips smallest-first, then one tail tile."""
     try:
-        return compact_surface_layout(width, height, mips, element_bytes(fmt),
-                                      4 if fmt in BC_FORMATS else 1, tile)
+        layout = compact_surface_layout(width, height, mips, element_bytes(fmt),
+                                        4 if fmt in BC_FORMATS else 1, tile)
+        if fmt == 11:
+            # Address calculations round up the allocation. DDS rows contain only
+            # logical texels, whose dimensions round down at each successive mip.
+            for mip in layout["mips"]:
+                mip["blocks_w"] = mip["pixels_w"]
+                mip["blocks_h"] = mip["pixels_h"]
+        return layout
     except ValueError as exc:
         raise LayoutError(str(exc)) from exc
 
@@ -633,7 +638,9 @@ def analyze(pool, index, *, allow_bcpack=True):
         return out
     span = pool.span(index, d["base"])
     out["allocation_span"] = span
-    allowed = ({0, 8} | bcpack.SUPPORTED_REBUILD_CODECS) if allow_bcpack else {0, 8}
+    allowed = {0, 8}
+    if allow_bcpack and d["format"] != 11:
+        allowed |= bcpack.SUPPORTED_REBUILD_CODECS
 
     if d["dimension"] == 1 and d["depth"] == 1:
         out["shape"] = "2d"
@@ -896,13 +903,13 @@ def scan_pools(paths, as_json=None, include_tuples=False):
                     eb = ELEMENT_BYTES.get(d["format"])
                     gated = not (d["mode"] in (4, 6, 36) and eb is not None and
                                  validated_compact(d, eb))
+                if d["format"] == 11:
+                    total["format11"] += 1
                 try:
                     layout = surface_layout(d["width"], d["height"], d["format"],
                                             d["mips"], tile_bytes(d["mode"]))
                 except LayoutError:
                     total["unsupported_format"] += 1
-                    if d["format"] == 11:
-                        total["format11"] += 1
                     if gated:
                         total["whitelist_gated"] += 1
                         total["gated_no_layout"] += 1
@@ -1299,7 +1306,7 @@ def dds_bytes(width, height, fmt, mips, linear, payload,
     hdr = bytearray(128)
     hdr[0:4] = b"DDS "
     flags = 0x1007 | (0x80000 if fmt in BC_FORMATS else 0x8)
-    if mips > 1:
+    if mips > 1 or fmt == 11:
         flags |= 0x20000
     if is_volume:
         flags |= 0x800000
@@ -1330,9 +1337,11 @@ def export(pool, index, out_path, mips=None, force=False, *, allow_provisional=F
         return 2
     d = a["descriptor"]
     shape = a.get("shape", "2d")
-    if shape != "volume" and d["format"] not in BC_FORMATS:
-        print(f"texture {index}: format {d['format']} is uncompressed; this tool does not "
-              "validate uncompressed 2D tiling, so it will not write a DDS", file=sys.stderr)
+    rgba16 = (shape == "2d" and d["format"] == 11 and d["mode"] in (0, 2)
+              and not (d["meta"] or d["extra"]))
+    if shape != "volume" and d["format"] not in BC_FORMATS and not rgba16:
+        print(f"texture {index}: unvalidated uncompressed layout for format {d['format']}, "
+              f"shape {shape}, mode {d['mode']}", file=sys.stderr)
         return 2
     if shape == "volume" and d["format"] not in VOLUME_FLOAT_FORMATS:
         print(f"texture {index}: volume format {d['format']} is not validated for export",

@@ -79,8 +79,8 @@ The compact row is not one thing:
   two-slice 2D arrays (`depth = 2`) with standard DXGI formats 28/71/83/98 (18 complete
   zlib/raw, 1 partial).
 
-The five format-11 records are 4×4, 8×4 or 128×4 `R16G16B16A16_UNORM`; the parser's
-element-size table has no 8-byte entry for format 11. The 678 records formerly skipped as
+The five format-11 records in this scan were 4×4, 8×4 or 128×4 `R16G16B16A16_UNORM`.
+Their retail payloads still need a direct check. The 678 records formerly skipped as
 array/volume descriptors (plus the 19 two-slice arrays above, 697 total) now have validated
 layouts in `tools/tex_headers.py` and `tools/ttpf_mips.py` (`docs/textures_arrays.md`).
 
@@ -264,9 +264,12 @@ What the layout change does to the 14,030:
 - The 1,223 BCPack skips are compact records whose every mip is BCPack; they were counted in
   the 14,030 before and are not part of the 33,507.
 
-The five DXGI 11 (`R16G16B16A16_UNORM`) records are a separate one-line gap: DXGI 11 is 8
-bytes per element, but the vendored element table has no entry. Their layout then matches,
-but uncompressed tiling is not validated, so they are not exported here.
+For raw/zlib 2D DXGI 11, `tools/ttpf_mips.py export` accepts plain descriptor modes 0
+and 2. Each texel contains four little-endian 16-bit channels. Tiled allocations keep their
+physical padding, while the DDS stores each level at its logical mip dimensions.
+Synthetic fixtures exercise the three recorded sizes and odd 67×35 and 129×67 chains.
+The tiled reference hashes come from AMD PAL AddrLib at `c5e800072a32`, using Navi21
+SW_4KB_S and SW_64KB_D. The five retail entries have not been re-exported.
 
 ### Sample validation
 
@@ -776,8 +779,8 @@ via `bcpack.decode_with_info`).
 2. **Decode BC6H/BC7 in `tools/ttpf_mips.py` `check`.** `tools/ttpf_mips.py` currently
    decodes BC1/3/4/5 pixels for the downsample check; adding BC6H/BC7 pixel decoders extends
    chain-error validation to those two formats.
-3. **Add DXGI 11 (`R16G16B16A16_UNORM`, 5 records) and validate 2D uncompressed tiling (formats
-   11, 28, 49, 56).** The 19 records formerly listed as DXGI 156/199/211/226 are resolved as
+3. **Check the five retail DXGI 11 records and validate 2D uncompressed tiling for
+   formats 28, 49 and 56.** The 19 records formerly listed as DXGI 156/199/211/226 are resolved as
    two-slice 2D arrays (`docs/textures_arrays.md`).
 4. **Generate local BCPack history tables from `<work>` (optional follow-up).** Add a local
    calibration script under `tools/` so players can derive `bc6h.json` / `bc7.json` (and, if
