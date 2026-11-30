@@ -53,7 +53,22 @@ float4 vs_vertex_buffer(float2 position : POSITION0) : SV_Position {
 }
 cbuffer RootColor : register(b0) { float4 color; };
 float4 ps_main() : SV_Target0 { return color; }
+float4 ps_bgra() : SV_Target0 { return color.bgra; }
+float4 ps_unindexed() : SV_Target0 { return color.grba; }
 )";
+
+struct LookupShader {
+    const wchar_t* filename;
+    const char* entry;
+    const char* profile;
+};
+
+constexpr std::array lookup_shaders{
+    LookupShader{L"vs_root_triangle.dxbc", "vs_main", "vs_5_0"},
+    LookupShader{L"ps_root_triangle.dxbc", "ps_main", "ps_5_0"},
+    LookupShader{L"ps_lookup_bgra.dxbc", "ps_bgra", "ps_5_0"},
+    LookupShader{L"triangle_ps_unknown.dxbc", "ps_unindexed", "ps_5_0"},
+};
 
 struct VertexData {
     float prefix[4];
@@ -108,6 +123,29 @@ bool compile_hlsl(const char* entry, const char* profile, ComPtr<ID3DBlob>& shad
     return true;
 }
 
+bool emit_lookup_dxbc(const std::filesystem::path& directory) {
+    std::error_code error;
+    std::filesystem::create_directories(directory, error);
+    CHECK(!error);
+    // Supply the same input inventory that shader_carve produces, including the untranslated PS.
+    std::ofstream inventory(directory / "index.json");
+    CHECK(inventory);
+    inventory << "[\n";
+    for (const auto& shader : lookup_shaders) {
+        ComPtr<ID3DBlob> bytecode;
+        CHECK(compile_hlsl(shader.entry, shader.profile, bytecode));
+        const auto path = directory / shader.filename;
+        CHECK_HR(D3DWriteBlobToFile(bytecode.Get(), path.c_str(), TRUE));
+        if (&shader != &lookup_shaders.front()) inventory << ",\n";
+        inventory << "{\"file\":\"" << path.filename().string() << "\",\"stage\":\""
+                  << std::string(shader.profile, 2) << "\"}";
+    }
+    inventory << "\n]\n";
+    inventory.close();
+    CHECK(inventory);
+    return true;
+}
+
 bool create_native_device(const VkPhysicalDeviceIDProperties& id, ComPtr<ID3D12Device>& device) {
     CHECK(id.deviceLUIDValid);
     LUID luid{};
@@ -146,8 +184,9 @@ bool create_proxy_device(const vktest::Device& vk, const VkPhysicalDevicePropert
     return true;
 }
 
-bool render(ID3D12Device* device, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECODE ps, bool xbox_abi,
-            bool use_vertex_buffer, Frames& pixels) {
+bool create_draw_pipeline(ID3D12Device* device, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECODE ps,
+                          bool use_vertex_buffer, ComPtr<ID3D12RootSignature>& root,
+                          ComPtr<ID3D12PipelineState>& pso, HRESULT expected_result = S_OK) {
     D3D12_ROOT_PARAMETER parameter{};
     parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     parameter.Constants = {0, 0, 4};
@@ -157,7 +196,6 @@ bool render(ID3D12Device* device, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECOD
     const D3D12_ROOT_SIGNATURE_DESC root_desc{1, &parameter, 0, nullptr, flags};
     ComPtr<ID3DBlob> root_blob;
     CHECK_HR(D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &root_blob, nullptr));
-    ComPtr<ID3D12RootSignature> root;
     CHECK_HR(device->CreateRootSignature(0, root_blob->GetBufferPointer(), root_blob->GetBufferSize(),
                                          IID_PPV_ARGS(&root)));
 
@@ -188,8 +226,23 @@ bool render(ID3D12Device* device, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECOD
     pso_desc.NumRenderTargets = 1;
     pso_desc.RTVFormats[0] = format;
     pso_desc.SampleDesc.Count = 1;
+    const HRESULT result = device->CreateGraphicsPipelineState(&pso_desc, IID_PPV_ARGS(&pso));
+    if (expected_result != S_OK) {
+        std::printf("Unindexed pixel shader PSO returned 0x%08lX (%s output)\n",
+                    static_cast<unsigned long>(result), pso ? "non-null" : "null");
+        CHECK(result == expected_result && !pso);
+        return true;
+    }
+    CHECK_HR(result);
+    CHECK(pso);
+    return true;
+}
+
+bool render(ID3D12Device* device, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECODE ps, bool xbox_abi,
+            bool use_vertex_buffer, Frames& pixels) {
+    ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pso;
-    CHECK_HR(device->CreateGraphicsPipelineState(&pso_desc, IID_PPV_ARGS(&pso)));
+    CHECK(create_draw_pipeline(device, vs, ps, use_vertex_buffer, root, pso));
 
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -377,24 +430,26 @@ void print_color(FILE* stream, Color color) {
                  unsigned(color[2]), unsigned(color[3]));
 }
 
-bool check_pixels(const char* backend, const Frames& frames, bool use_vertex_buffer) {
+bool check_pixels(const char* backend, const Frames& frames, bool use_vertex_buffer,
+                  const std::array<Color, colors.size()>& expected_colors = colors) {
     bool ok = true;
     for (std::size_t frame = 0; frame < frames.size(); ++frame) {
         const auto& image = frames[frame];
+        const Color foreground_color = expected_colors[frame];
         const bool second_geometry = use_vertex_buffer && frame % 2 == 1;
         UINT foreground = 0, exterior = 0, mismatches = 0;
         for (UINT y = 0; y < height; ++y) {
             for (UINT x = 0; x < width; ++x) {
                 const Color actual = image[y * width + x];
-                foreground += actual == colors[frame];
+                foreground += actual == foreground_color;
                 exterior += actual == background;
                 // Screen vertices are (16,16), (48,16), (16,48) or (52,28), (52,52), (28,52).
                 // Pixel centers on the diagonal are compared byte for byte against native D3D12.
                 const bool within_axes = second_geometry ? x < 52 && y < 52 : x >= 16 && y >= 16;
                 const bool diagonal = within_axes && x + y == (second_geometry ? 79u : 63u);
                 const bool interior = within_axes && (second_geometry ? x + y > 79 : x + y < 63);
-                const Color expected = interior ? colors[frame] : background;
-                if (actual == expected || (diagonal && actual == colors[frame])) continue;
+                const Color expected = interior ? foreground_color : background;
+                if (actual == expected || (diagonal && actual == foreground_color)) continue;
                 if (mismatches++ == 0) {
                     std::fprintf(stderr, "%s draw %zu first unexpected pixel (%u,%u): ", backend, frame + 1, x, y);
                     print_color(stderr, actual);
@@ -405,7 +460,7 @@ bool check_pixels(const char* backend, const Frames& frames, bool use_vertex_buf
             }
         }
         std::printf("%s draw %zu: %u triangle pixels ", backend, frame + 1, foreground);
-        print_color(stdout, colors[frame]);
+        print_color(stdout, foreground_color);
         std::printf(", %u background pixels ", exterior);
         print_color(stdout, background);
         std::printf(", %u coverage/color mismatches\n", mismatches);
@@ -427,6 +482,59 @@ bool compare_frame(const std::vector<Color>& actual, const std::vector<Color>& e
     print_color(stderr, *expected_pixel);
     std::fputc('\n', stderr);
     return false;
+}
+
+bool run_lookup_draw(ID3D12Device* native, ID3D12Device* proxy,
+                     D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECODE ps, const char* label,
+                     const std::array<Color, colors.size()>& expected_colors) {
+    std::printf("Drawing %s through shader lookup and native D3D12\n", label);
+    Frames reference, translated;
+    CHECK(render(native, vs, ps, false, false, reference));
+    CHECK(render(proxy, vs, ps, true, false, translated));
+    CHECK(check_pixels("D3D12", reference, false, expected_colors));
+    CHECK(check_pixels("Vulkan", translated, false, expected_colors));
+    for (std::size_t frame = 0; frame < reference.size(); ++frame)
+        CHECK(compare_frame(translated[frame], reference[frame], frame, "native D3D12"));
+    std::printf("%s: all %zu RGBA8 pixels match native D3D12 byte for byte\n",
+                label, reference.size() * width * height);
+    return true;
+}
+
+bool run_shader_lookup_test(const vktest::Device& vk, const VkPhysicalDeviceProperties2& properties,
+                            const VkPhysicalDeviceIDProperties& id, const std::filesystem::path& directory) {
+    std::array<ComPtr<ID3DBlob>, lookup_shaders.size()> blobs;
+    std::array<D3D12_SHADER_BYTECODE, lookup_shaders.size()> bytecodes;
+    for (std::size_t i = 0; i < blobs.size(); ++i) {
+        const auto path = directory / lookup_shaders[i].filename;
+        CHECK_HR(D3DReadFileToBlob(path.c_str(), &blobs[i]));
+        bytecodes[i] = {blobs[i]->GetBufferPointer(), blobs[i]->GetBufferSize()};
+        CHECK(bytecodes[i].BytecodeLength >= 4 && std::memcmp(bytecodes[i].pShaderBytecode, "DXBC", 4) == 0);
+    }
+    const auto& [vs, rgba, bgra, unindexed] = bytecodes;
+    CHECK(unindexed.BytecodeLength == bgra.BytecodeLength);
+    CHECK(std::memcmp(unindexed.pShaderBytecode, bgra.pShaderBytecode, bgra.BytecodeLength) != 0);
+
+    ComPtr<ID3D12Device> native, proxy;
+    CHECK(create_native_device(id, native));
+    CHECK(create_proxy_device(vk, properties.properties, proxy));
+    CHECK(run_lookup_draw(native.Get(), proxy.Get(), vs, rgba, "RGBA", colors));
+
+    {
+        ComPtr<ID3D12RootSignature> root;
+        ComPtr<ID3D12PipelineState> pso;
+        CHECK(create_draw_pipeline(native.Get(), vs, unindexed, false, root, pso));
+        std::printf("Native D3D12 accepted the unindexed DXBC (%zu bytes, same size as BGRA)\n",
+                    unindexed.BytecodeLength);
+        CHECK(create_draw_pipeline(proxy.Get(), vs, unindexed, false, root, pso,
+                                   HRESULT_FROM_WIN32(ERROR_NOT_FOUND)));
+    }
+
+    auto bgra_colors = colors;
+    for (auto& color : bgra_colors) std::swap(color[0], color[2]);
+    CHECK(run_lookup_draw(native.Get(), proxy.Get(), vs, bgra, "BGRA", bgra_colors));
+    proxy.Reset();
+    CHECK(vk.validation_errors() == 0);
+    return true;
 }
 
 bool run_test(const vktest::Device& vk, const VkPhysicalDeviceProperties2& properties,
@@ -479,9 +587,14 @@ bool run_test(const vktest::Device& vk, const VkPhysicalDeviceProperties2& prope
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 3 && std::wcscmp(argv[1], L"--emit-dxbc") == 0)
+        return emit_lookup_dxbc(argv[2]) ? 0 : 1;
+    const bool shader_lookup = argc == 3 && std::wcscmp(argv[1], L"--shader-lookup") == 0;
     const bool use_vertex_buffer = argc == 4 && std::wcscmp(argv[3], L"--vertex-buffer") == 0;
     if (argc != 3 && !use_vertex_buffer) {
-        std::fputs("usage: d3d12_triangle_test <translated VS.spv> <translated PS.spv> [--vertex-buffer]\n", stderr);
+        std::fputs("usage: d3d12_triangle_test <translated VS.spv> <translated PS.spv> [--vertex-buffer]\n"
+                   "       d3d12_triangle_test --emit-dxbc <fixture directory>\n"
+                   "       d3d12_triangle_test --shader-lookup <fixture directory>\n", stderr);
         return 1;
     }
     vktest::Device vk;
@@ -501,5 +614,6 @@ int wmain(int argc, wchar_t** argv) {
         std::puts("skip: bindless descriptor features and 144 push-constant bytes are required");
         return 77;
     }
+    if (shader_lookup) return run_shader_lookup_test(vk, properties, id, argv[2]) ? 0 : 1;
     return run_test(vk, properties, id, argv[1], argv[2], use_vertex_buffer) ? 0 : 1;
 }

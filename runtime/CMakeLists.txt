@@ -579,7 +579,7 @@ if(TARGET Vulkan::Headers)
     add_library(gta6rt_d3d12_com STATIC shims/d3d12_com.cpp shims/d3d12_vulkan_device.cpp shims/d3d12_xs_device.cpp
                 ${RECITY_STUBS})   # d3d12_vulkan_device.cpp reads the PC device behind the proxy (#224)
     target_include_directories(gta6rt_d3d12_com PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
-    target_link_libraries(gta6rt_d3d12_com PUBLIC Vulkan::Headers PRIVATE gta6rt_root_signature)
+    target_link_libraries(gta6rt_d3d12_com PUBLIC Vulkan::Headers PRIVATE gta6rt_root_signature bcrypt)
     target_compile_definitions(gta6rt_d3d12_com PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(gta6rt_d3d12_com PRIVATE /W4 /permissive- /utf-8)
 
@@ -635,22 +635,37 @@ if(TARGET Vulkan::Headers)
       set(triangle_vs "${triangle_dir}/spirv/vs_root_triangle.spv")
       set(vertex_buffer_vs "${triangle_dir}/spirv/vs_vertex_buffer.spv")
       set(triangle_ps "${triangle_dir}/spirv/ps_root_triangle.spv")
+      set(bgra_ps "${triangle_dir}/spirv/ps_lookup_bgra.spv")
       set(shader_dir "${CMAKE_CURRENT_SOURCE_DIR}/test/shaders")
       set(tool_dir "${CMAKE_CURRENT_SOURCE_DIR}/../tools")
       get_filename_component(as_dir "${RECITY_SPIRV_AS}" DIRECTORY)
       get_filename_component(val_dir "${RECITY_SPIRV_VAL}" DIRECTORY)
-      add_custom_command(OUTPUT "${triangle_vs}" "${triangle_ps}" "${vertex_buffer_vs}"
+      add_custom_command(OUTPUT "${triangle_vs}" "${triangle_ps}" "${vertex_buffer_vs}" "${bgra_ps}"
         COMMAND "${CMAKE_COMMAND}" -E env "LLVM_MC=${triangle_mc}" "PATH=${as_dir};${val_dir};$ENV{PATH}"
                 "$<TARGET_FILE:Python3::Interpreter>" -I "${shader_dir}/build.py" "${triangle_dir}"
-                vs_root_triangle ps_root_triangle vs_vertex_buffer
+                vs_root_triangle ps_root_triangle vs_vertex_buffer ps_lookup_bgra
         DEPENDS "${shader_dir}/vs_root_triangle.asm" "${shader_dir}/ps_root_triangle.asm" "${shader_dir}/vs_vertex_buffer.asm"
-                "${shader_dir}/build.py" "${shader_dir}/compute_fixture.py" "${tool_dir}/mc_command.py"
+                "${shader_dir}/ps_lookup_bgra.asm" "${shader_dir}/build.py" "${shader_dir}/compute_fixture.py" "${tool_dir}/mc_command.py"
                 "${tool_dir}/rdna2spirv.py" "${tool_dir}/shader_ir.py" "${tool_dir}/spirv_stubs.py"
         COMMENT "Translating and validating root-constant triangle shaders" VERBATIM)
-      target_sources(d3d12_triangle_test PRIVATE "${triangle_vs}" "${triangle_ps}" "${vertex_buffer_vs}")
+      target_sources(d3d12_triangle_test PRIVATE "${triangle_vs}" "${triangle_ps}" "${vertex_buffer_vs}" "${bgra_ps}")
       add_test(NAME d3d12_triangle COMMAND d3d12_triangle_test "${triangle_vs}" "${triangle_ps}")
       add_test(NAME d3d12_vertex_buffer COMMAND d3d12_triangle_test "${vertex_buffer_vs}" "${triangle_ps}" --vertex-buffer)
-      set_tests_properties(d3d12_triangle d3d12_vertex_buffer PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+      # Pair native DXBC references with independently assembled RDNA2 fixtures via the production index writer.
+      set(lookup_dxbc "${triangle_dir}/dxbc")
+      set(lookup_index "${triangle_dir}/spirv/lookup.tsv")
+      add_custom_command(OUTPUT "${lookup_index}"
+        BYPRODUCTS "${lookup_dxbc}/index.json" "${lookup_dxbc}/vs_root_triangle.dxbc" "${lookup_dxbc}/ps_root_triangle.dxbc"
+                   "${lookup_dxbc}/ps_lookup_bgra.dxbc" "${lookup_dxbc}/triangle_ps_unknown.dxbc"
+        COMMAND d3d12_triangle_test --emit-dxbc "${lookup_dxbc}"
+        COMMAND Python3::Interpreter -I "${tool_dir}/shader_lookup.py" "${lookup_dxbc}" "${triangle_dir}/spirv"
+        DEPENDS d3d12_triangle_test "${tool_dir}/shader_lookup.py" "${tool_dir}/fssm_unpack.py"
+                "${triangle_vs}" "${triangle_ps}" "${bgra_ps}"
+        COMMENT "Indexing original PSO shader bytecode for the triangle lookup test" VERBATIM)
+      add_custom_target(d3d12_shader_lookup_fixture ALL DEPENDS "${lookup_index}")
+      add_test(NAME d3d12_shader_lookup COMMAND d3d12_triangle_test --shader-lookup "${lookup_dxbc}")
+      set_tests_properties(d3d12_shader_lookup PROPERTIES ENVIRONMENT "RECITY_SHADER_INDEX=${lookup_index}")
+      set_tests_properties(d3d12_triangle d3d12_vertex_buffer d3d12_shader_lookup PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     else()
       message(STATUS "d3d12_triangle pixel test needs llvm-mc with AMDGPU, spirv-as and spirv-val")
     endif()

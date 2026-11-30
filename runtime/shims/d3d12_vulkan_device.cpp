@@ -11,6 +11,7 @@
 #include "d3d12_trace.h"
 #include "d3d12_xs_device.h"
 #include "../src/gfx10_descriptors.h"
+#include "../src/offline_shader_lookup.h"
 #include "../src/root_signature.h"
 #include "../src/vulkan_bindless.h"
 #include "../src/vulkan_memory.h"
@@ -220,6 +221,7 @@ VkImageCreateInfo texture_create_info(const D3D12_RESOURCE_DESC& desc, const For
 // What a device's children need from it, kept apart from the COM class so children can hold a plain pointer.
 struct DeviceState {
     VulkanDeviceInfo info;
+    OfflineShaderLookup shaders;
     std::unique_ptr<recity::VulkanContext> context;
     VkPhysicalDeviceMemoryProperties memory{};
     // D3D-96: upload-heap buffers prefer DEVICE_LOCAL | HOST_VISIBLE memory, so the GPU reads them from VRAM. Only
@@ -1361,19 +1363,24 @@ private:
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
 };
 
-// ReCity host envelope, version 1. Ordinary D3D/Xbox shader containers need a separate lookup.
+// ReCity host envelope, version 1. Guest bytecode is resolved through the offline index.
 constexpr uint32_t kTranslatedMagic = 0x50534352; // RCSP
-HRESULT translated_words(D3D12_SHADER_BYTECODE code, VkShaderStageFlagBits stage, bool position_input,
+HRESULT translated_words(OfflineShaderLookup& lookup, D3D12_SHADER_BYTECODE code, VkShaderStageFlagBits stage, bool position_input,
                          std::vector<uint32_t>& words) {
     if (!code.pShaderBytecode || !code.BytecodeLength) return E_INVALIDARG;
-    uint32_t header[3];
-    if (code.BytecodeLength < sizeof(header)) return E_NOTIMPL;
-    std::memcpy(header, code.pShaderBytecode, sizeof(header));
-    if (header[0] != kTranslatedMagic || header[1] != 1) return E_NOTIMPL;
-    if (header[2] != stage || code.BytecodeLength % 4 || code.BytecodeLength < sizeof(header) + 20)
-        return E_INVALIDARG;
-    words.resize((code.BytecodeLength - sizeof(header)) / 4);
-    std::memcpy(words.data(), static_cast<const uint8_t*>(code.pShaderBytecode) + sizeof(header), words.size() * 4);
+    uint32_t header[3]{};
+    std::memcpy(header, code.pShaderBytecode, (std::min)(code.BytecodeLength, sizeof(header)));
+    if (header[0] == kTranslatedMagic) {
+        if (header[1] != 1) return E_NOTIMPL;
+        if (header[2] != static_cast<uint32_t>(stage) || code.BytecodeLength % 4 || code.BytecodeLength < sizeof(header) + 20)
+            return E_INVALIDARG;
+        words.resize((code.BytecodeLength - sizeof(header)) / 4);
+        std::memcpy(words.data(), static_cast<const uint8_t*>(code.pShaderBytecode) + sizeof(header), words.size() * 4);
+    } else {
+        HRESULT hr = lookup.resolve(stage == VK_SHADER_STAGE_VERTEX_BIT ? "vs" : "ps",
+                                    code.pShaderBytecode, code.BytecodeLength, words);
+        if (FAILED(hr)) return hr;
+    }
     if (words[0] != 0x07230203 || words[1] < 0x10000 || words[1] > 0x10600 || !words[3] || words[4])
         return E_INVALIDARG;
     // Offline validation owns SPIR-V semantics. This pass limits the host ABI to resources and
@@ -1499,9 +1506,9 @@ HRESULT create_triangle_pipeline(DeviceState& state, IUnknown* owner, const D3D1
     }
     std::vector<uint32_t> words[2];
     constexpr VkShaderStageFlagBits stages[]{VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
-    HRESULT hr = translated_words(d.VS, stages[0], position_input, words[0]);
+    HRESULT hr = translated_words(state.shaders, d.VS, stages[0], position_input, words[0]);
     if (FAILED(hr)) return hr;
-    hr = translated_words(d.PS, stages[1], false, words[1]);
+    hr = translated_words(state.shaders, d.PS, stages[1], false, words[1]);
     if (FAILED(hr)) return hr;
     VkDevice dev = state.info.device;
     const auto proc = reinterpret_cast<PFN_vkGetDeviceProcAddr>(

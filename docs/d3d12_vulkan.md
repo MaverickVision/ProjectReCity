@@ -417,13 +417,26 @@ layout. It retains the parsed signature and packed SGPR map and owns a Vulkan pi
 set 0 and the translator's 144-byte VS/PS push-constant range. Signatures that need spill storage and devices
 without the bindless set or enough push-constant space are refused.
 
-For the first graphics draw, the host can pass a validated, offline-translated VS/PS pair via
-`translated_shader_blob`. A direct command list snapshots the PSO, bound RTV, viewport, scissor and packed
+For a graphics PSO, the runtime looks up each VS and PS using the stage, SHA-256 and length of the
+bytecode supplied to `CreateGraphicsPipelineState`. The shaders stage indexes the complete carved DXBC
+and selected unpacked FSSM for each available translated module in `lookup.tsv` beside the SPIR-V files.
+The runtime stage writes `shader_path.txt` beside the executable to locate that directory. Without the
+sidecar the runtime looks under `shaders/` beside the executable. `RECITY_SHADER_INDEX` can point to an
+explicit index. An unindexed shader returns `HRESULT_FROM_WIN32(ERROR_NOT_FOUND)` and a null PSO.
+Host callers can also pass translated modules via `translated_shader_blob`.
+
+A direct command list snapshots the PSO, bound RTV, viewport, scissor and packed
 root constants on each `DrawInstanced`. The supported path uses vertex IDs or one POSITION0 input, one single-sample RGBA8 UNORM
 target and a triangle list with solid fill, no culling, blending or depth. In `d3d12_triangle`, four draws
 update a pixel shader's color through both D3D12 root-constant setters. All 64 × 64 pixels of each draw,
 including the diagonal edge, are checked against equivalent native D3D12 on the same adapter. The fixture
 shaders are handwritten RDNA2 assembled with llvm-mc and translated with rdna2spirv.py.
+
+`d3d12_shader_lookup` supplies identical compiled DXBC blobs to the proxy and native D3D12 on the same
+adapter. The offline fixture pairs each known DXBC with a handwritten RDNA2 equivalent. One PS exports
+RGBA and the other swaps red and blue. The test compares all four channels for each pixel in four draws
+per shader, with a valid unindexed PS between them. The byte format supplied by a retail game's PSO
+still needs a capture from that path.
 
 `d3d12_vertex_buffer` instead supplies vertex positions from slot 0 as `R32G32_FLOAT`. The translated VS
 declares a float vector at location 0 and consumes the fetched (x, y, 0, 1). The host must pair this test
@@ -434,7 +447,7 @@ owning device and binds its stride with `vkCmdBindVertexBuffers2`. The test swit
 and a copied default-heap buffer on the same PSO. It compares both shapes to native D3D12 on the same adapter.
 
 Known gaps: buffer and constant-buffer views (UAV clears read the descriptor bytes, so they do not wait on view
-creation), root descriptors and tables, static samplers, guest shader-to-SPIR-V lookup, multi-attribute input layouts,
+creation), root descriptors and tables, static samplers, multi-attribute input layouts,
 indexed draws, graphics state beyond the subset above, typeless volume RTVs,
 placed resources, the shared buffer arena for shader-addressed loads, depth-stencil resolves,
 1D textures and the swapchain;
@@ -840,13 +853,12 @@ bits 25/26 plus table-load and high-dword-truncation flags).
 
 ### 3.6 Shader identity, PSOs and feature selection
 
-A D3D12 PSO carries DXBC containers, not SPIR-V. The layer identifies a shader by hashing the **FSSM payload** (the
-native RDNA2 program inside the container) and looking it up in a build-time table keyed by `(stage, hash)`. The
-build emits that hash for every translation; the runtime extracts the FSSM chunk from the DXBC container the same
-way `tools/fssm_unpack.py` does. The current `spirv/index.json` is keyed by carve name, which the runtime may not
-have; add the content hash to the index.
+The graphics PSO lookup hashes the bytes supplied by its caller. The offline build joins the carve and
+translation indexes by name and writes exact DXBC and selected FSSM identities to `spirv/lookup.tsv`.
+The runtime therefore needs neither a carve name nor a decompression step when creating the PSO.
+Alternate wrappers and other shader stages need separate coverage.
 
-Pipeline creation:
+Pipeline creation beyond the current VS/PS subset is designed as follows.
 
 - `D3D12_GRAPHICS_PIPELINE_STATE_DESC` and the `D3D12_PIPELINE_STATE_STREAM_DESC` subobjects are both supported.
   Parse the stream subobjects in order; unknown types are a hard error with the type number logged.
