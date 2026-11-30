@@ -736,7 +736,9 @@ def _bc6h_blocks(lanes, nblocks, provisional, *, history=None):
     """
     if len(lanes[0]) != 2 * nblocks:
         raise BcpackError("BC6H lane length does not match the block count")
-    eh_table, ih_table, eclass, iclass, ep_bits = _bptc.load_bc6h(history, include_endpoint_bits=True)
+    eh_table, ih_table, eclass, iclass, ep_bits, ix_bits = _bptc.load_bc6h(
+        history, include_endpoint_bits=True, include_index_bits=True
+    )
     anchor2 = _bptc.BC7_ANCHOR2
     out = bytearray(nblocks * 16)
     st_e = [None] * nblocks
@@ -758,6 +760,7 @@ def _bc6h_blocks(lanes, nblocks, provisional, *, history=None):
         code = _BC6H_CODE[mode]
         trans, base, deltas, reg = _BC6H_INFO[code]
         part = l15[b] if l15[b] < 31 else 31
+        ibits = 3 if reg == 2 else 4
 
         di = _inter8(l1[a], l1[b])
         de = (di + _unzig(_inter8(l0[a], l0[b]))) & 255
@@ -791,7 +794,18 @@ def _bc6h_blocks(lanes, nblocks, provisional, *, history=None):
         else:
             entry = 256 + i - di
             iref = ih_table[entry]
-            iroot[i] = entry
+            if entry in ix_bits:
+                for pixel, known in enumerate(ix_bits[entry]):
+                    if known < ibits:
+                        if provisional is None:
+                            raise BcpackProvisionalError(
+                                f"BC6H block {i} references index history entry {entry}: mode {mode}, "
+                                f"pixel {pixel} needs {ibits} confirmed bits, has {known}"
+                            )
+                        iroot[i] = entry
+                        break
+            else:
+                iroot[i] = entry
         if iroot[i] >= 0:
             r = iroot[i]
             idxs[r] = idxs.get(r, 0) + 1
@@ -824,7 +838,6 @@ def _bc6h_blocks(lanes, nblocks, provisional, *, history=None):
                 f_block[c] = (_bc6h_stream_w(mode, w), x, 0, 0)
         st_e[i] = (st_block[0], st_block[1], st_block[2])
 
-        ibits = 3 if reg == 2 else 4
         imask = (1 << ibits) - 1
         ishift = 4 - ibits
         ix_block = [0] * 16

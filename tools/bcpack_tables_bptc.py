@@ -242,7 +242,7 @@ def _load_bc7_history(sec, value_key, depth_key, confirmed_key, empty, max_depth
     return values, bits, confirmed
 
 
-def load_bc6h(history=None, *, include_endpoint_bits=False):
+def load_bc6h(history=None, *, include_endpoint_bits=False, include_index_bits=False):
     """Return `(endpoint_history, index_history, endpoint_class, index_class)`.
 
     With `history=None`, returns empty/unknown tables (class `0` for all 256
@@ -250,12 +250,17 @@ def load_bc6h(history=None, *, include_endpoint_bits=False):
     external file. When `history` is a local JSON file, directory containing
     `bc6h.json`, or dict, populates the BC6H initial history tables from it.
     With `include_endpoint_bits=True`, append a dict of explicitly confirmed
-    leading-bit counts by endpoint slot.
+    leading-bit counts by endpoint slot. With `include_index_bits=True`,
+    append the corresponding per-pixel index precision after any endpoint depths.
     """
     sec = _read_history_section(history, "bc6h", "endpointHistory", "indexHistory")
     if sec is None:
         result = _EMPTY_BC6H_EH, _EMPTY_BC6H_IH, _EMPTY_BC6H_CLS, _EMPTY_BC6H_CLS
-        return (*result, {}) if include_endpoint_bits else result
+        if include_endpoint_bits:
+            result += ({},)
+        if include_index_bits:
+            result += ({},)
+        return result
     eh = list(_EMPTY_BC6H_EH)
     ih = list(_EMPTY_BC6H_IH)
     ec = list(_EMPTY_BC6H_CLS)
@@ -290,8 +295,22 @@ def load_bc6h(history=None, *, include_endpoint_bits=False):
                     ec[i] = int(any(any(ch) for ch in row))
             else:
                 ec[i] = 0
+    index_bits = {}
+    for i, depth in _iter_entries(sec.get("indexConfirmedBits"), include_null=True):
+        if i in indices:
+            if _is_integer_row(depth, 16) and all(0 <= d <= 4 for d in depth):
+                row = tuple(depth)
+                index_bits[i] = row
+                if ic[i] == 3 and min(row) < 4:
+                    ic[i] = int(any(row))
+            else:
+                ic[i] = 0
     result = tuple(eh), tuple(ih), tuple(ec), tuple(ic)
-    return (*result, endpoint_bits) if include_endpoint_bits else result
+    if include_endpoint_bits:
+        result += (endpoint_bits,)
+    if include_index_bits:
+        result += (index_bits,)
+    return result
 
 
 def load_bc7(history=None):
