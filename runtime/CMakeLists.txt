@@ -672,6 +672,11 @@ if(TARGET Vulkan::Headers)
       add_test(NAME d3d12_shader_lookup COMMAND d3d12_triangle_test --shader-lookup "${lookup_dxbc}")
       add_test(NAME d3d12_indexed_draw COMMAND d3d12_triangle_test --indexed "${lookup_dxbc}")
       add_test(NAME d3d12_textured_quad COMMAND d3d12_triangle_test --textured-quad "${lookup_dxbc}")
+      add_test(NAME d3d12_bptc_sampling COMMAND "$<TARGET_FILE:Python3::Interpreter>" -I
+               "${CMAKE_CURRENT_SOURCE_DIR}/../tests/run_bptc_gpu_sampling.py"
+               "$<TARGET_FILE:d3d12_triangle_test>" "${lookup_dxbc}")
+      set_tests_properties(d3d12_bptc_sampling PROPERTIES ENVIRONMENT "RECITY_SHADER_INDEX=${lookup_index}"
+                           SKIP_RETURN_CODE 77 TIMEOUT 180)
       add_test(NAME d3d12_vertex_uv COMMAND d3d12_triangle_test --vertex-uv "${lookup_dxbc}")
       add_test(NAME d3d12_vertex_uv_append COMMAND d3d12_triangle_test --vertex-uv-append "${lookup_dxbc}")
       add_test(NAME d3d12_heap_switch COMMAND d3d12_triangle_test --heap-switch "${lookup_dxbc}")

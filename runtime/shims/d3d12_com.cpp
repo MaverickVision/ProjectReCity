@@ -140,7 +140,7 @@ public:
         check_graphics(bind_pipeline(state));
     }
     bool bind_pipeline(ID3D12PipelineState* state) {
-        if (!graphics_recording() || !graphics_pipeline_binding(state, owner_, pipeline_, pipeline_root_,
+        if (!graphics_recording() || !graphics_pipeline_binding(state, owner_, pipeline_, pipeline_color_format_, pipeline_root_,
                                                                 vertex_fetch_bytes_, robust_vertex_fetch_, tables_required_))
             return false;
         pipeline_owner_ = retain(state);
@@ -250,6 +250,7 @@ public:
         vertex_fetch_bytes_ = 0;
         robust_vertex_fetch_ = false;
         pipeline_root_ = nullptr;
+        pipeline_color_format_ = VK_FORMAT_UNDEFINED;
         pipeline_ = VK_NULL_HANDLE;
         viewport_set_ = scissor_set_ = false;
         target_ = {};
@@ -629,6 +630,7 @@ private:
                           reinterpret_cast<std::uintptr_t>(root_signature_pipeline_layout(root_.get())), pipeline_owner_,
                           viewport_, scissor_, constants_, vertices, instances, first_vertex, first_instance,
                           vertex_fetch_bytes_ ? vertex_buffer_ : recity::VertexBufferView{}, indexed};
+        draw.pipeline_color_format = pipeline_color_format_;
         if (tables_required_) {
             const auto& heap = heaps_[0] ? heap_bindings_[0] : heap_bindings_[1];
             draw.constants.resize(36); // s0..s31, heap_base, code_base
@@ -654,6 +656,7 @@ private:
     std::shared_ptr<ID3D12PipelineState> pipeline_owner_;
     ID3D12RootSignature* pipeline_root_ = nullptr;  // retained by the pipeline
     VkPipeline pipeline_ = VK_NULL_HANDLE;
+    VkFormat pipeline_color_format_ = VK_FORMAT_UNDEFINED;
     recity::VertexBufferView vertex_buffer_{};
     recity::IndexBufferView index_buffer_{};
     UINT vertex_fetch_bytes_ = 0;

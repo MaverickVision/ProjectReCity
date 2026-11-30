@@ -1321,13 +1321,15 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                  v[0] < vk.viewport_bounds[0] || v[1] < vk.viewport_bounds[0] ||
                  double(v[0]) + v[2] > vk.viewport_bounds[1] || double(v[1]) + v[3] > vk.viewport_bounds[1]))
                 return ReplayResult::unsupported;
+            const auto pipeline_format = draw->pipeline_color_format
+                ? static_cast<VkFormat>(draw->pipeline_color_format) : VK_FORMAT_R8G8B8A8_UNORM;
             if (!p.binding.image || !p.binding.color_attachment || p.binding.samples != 1 ||
                 p.binding.volume || draw->target.layer_count != 1 ||
-                detail::color_view_format(p.binding, draw->target) != VK_FORMAT_R8G8B8A8_UNORM ||
+                detail::color_view_format(p.binding, draw->target) != pipeline_format ||
                 !detail::view_range(p.binding, draw->target, VK_IMAGE_ASPECT_COLOR_BIT, p.range))
                 return ReplayResult::unsupported;
             ResourceBinding view = p.binding;
-            view.format = VK_FORMAT_R8G8B8A8_UNORM;
+            view.format = pipeline_format;
             p.view = vk.image_view(view, p.range);
             if (!p.view) return ReplayResult::unsupported;
             p.rects = detail::clip(std::span<const Rect>(&draw->scissor, 1),

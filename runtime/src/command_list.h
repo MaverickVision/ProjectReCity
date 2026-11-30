@@ -380,6 +380,7 @@ struct GraphicsDraw {
     std::optional<IndexedDraw> indexed{};
     std::uintptr_t descriptor_set = 0;
     std::array<std::shared_ptr<void>, 2> heap_owners{};
+    std::uint32_t pipeline_color_format = 0;  // VkFormat; legacy draw producers use RGBA8_UNORM.
 };
 
 struct ClearRenderTarget {

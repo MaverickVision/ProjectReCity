@@ -1724,6 +1724,7 @@ public:
     RootSignature* root_;
     IUnknown* owner;
     VkPipeline pipeline = VK_NULL_HANDLE;
+    VkFormat color_format = VK_FORMAT_UNDEFINED;
     UINT vertex_fetch_bytes = 0;
     bool robust_vertex_fetch = false;
     UINT required_tables = 0;
@@ -1736,7 +1737,8 @@ HRESULT create_triangle_pipeline(DeviceState& state, IUnknown* owner, const D3D1
     const auto& r = d.RasterizerState;
     const auto& b = d.BlendState.RenderTarget[0];
     if (d.PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE || d.NumRenderTargets != 1 ||
-        d.RTVFormats[0] != DXGI_FORMAT_R8G8B8A8_UNORM || d.DSVFormat != DXGI_FORMAT_UNKNOWN ||
+        (d.RTVFormats[0] != DXGI_FORMAT_R8G8B8A8_UNORM && d.RTVFormats[0] != DXGI_FORMAT_R32G32B32A32_FLOAT) ||
+        d.DSVFormat != DXGI_FORMAT_UNKNOWN ||
         d.SampleDesc.Count != 1 || d.SampleDesc.Quality || d.InputLayout.NumElements > 2 || d.GS.BytecodeLength ||
         d.HS.BytecodeLength || d.DS.BytecodeLength || d.StreamOutput.NumEntries || d.StreamOutput.NumStrides ||
         d.IBStripCutValue != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED || d.NodeMask > 1 || d.Flags ||
@@ -1800,6 +1802,7 @@ HRESULT create_triangle_pipeline(DeviceState& state, IUnknown* owner, const D3D1
     auto drop_pipeline = reinterpret_cast<PFN_vkDestroyPipeline>(proc(dev, "vkDestroyPipeline"));
     if (!make_module || !drop_module || !make_pipeline || !drop_pipeline) return E_NOTIMPL;
     auto* object = new GraphicsPipeline(dev, drop_pipeline, root, owner);
+    object->color_format = vulkan_format(d.RTVFormats[0], false).format;
     // Physical loads can compute a table address dynamically. Require every table visible to the
     // consuming stage until the translator supplies per-parameter usage, including across PSO changes.
     object->required_tables = (vs_interface.reads_tables ? vertex_tables : 0) |
@@ -1848,10 +1851,9 @@ HRESULT create_triangle_pipeline(DeviceState& state, IUnknown* owner, const D3D1
         VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
         dynamic.dynamicStateCount = attribute_count ? 3 : 2;
         dynamic.pDynamicStates = dynamic_states;
-        const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
         VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
         rendering.colorAttachmentCount = 1;
-        rendering.pColorAttachmentFormats = &format;
+        rendering.pColorAttachmentFormats = &object->color_format;
         VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         info.pNext = &rendering;
         info.stageCount = 2;
@@ -3560,12 +3562,13 @@ std::vector<uint32_t> translated_shader_blob(const std::vector<uint32_t>& words,
     return result;
 }
 
-bool graphics_pipeline_binding(ID3D12PipelineState* state, IUnknown* device, VkPipeline& pipeline,
+bool graphics_pipeline_binding(ID3D12PipelineState* state, IUnknown* device, VkPipeline& pipeline, VkFormat& color_format,
                                ID3D12RootSignature*& root, UINT& vertex_fetch_bytes, bool& robust_vertex_fetch,
                                UINT& required_tables) {
     auto* pso = GraphicsPipeline::from<GraphicsPipeline>(state);
     if (!pso || pso->owner != device) return false;
     pipeline = pso->pipeline;
+    color_format = pso->color_format;
     root = pso->root_;
     vertex_fetch_bytes = pso->vertex_fetch_bytes;
     robust_vertex_fetch = pso->robust_vertex_fetch;
