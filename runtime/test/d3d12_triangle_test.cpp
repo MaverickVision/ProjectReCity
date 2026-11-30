@@ -8,7 +8,9 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cwchar>
 #include <filesystem>
 #include <fstream>
@@ -46,9 +48,30 @@ constexpr char hlsl[] = R"(
 float4 vs_main(uint vertex : SV_VertexID) : SV_Position {
     return float4(vertex == 1 ? 0.5 : -0.5, vertex == 2 ? -0.5 : 0.5, 0, 1);
 }
+float4 vs_vertex_buffer(float2 position : POSITION0) : SV_Position {
+    return float4(position, 0, 1);
+}
 cbuffer RootColor : register(b0) { float4 color; };
 float4 ps_main() : SV_Target0 { return color; }
 )";
+
+struct VertexData {
+    float prefix[4];
+    float first[3][4];
+    float second_view_guard[4][6];
+    float second[4][6];
+};
+
+// Each position starts after a sentinel float. The second view has a larger stride and skips one vertex.
+constexpr VertexData vertices{
+    {4, 4, 4, 4},
+    {{4, -0.5f,  0.5f, 4}, {4, 0.5f, 0.5f, 4}, {4, -0.5f, -0.5f, 4}},
+    {}, // A stale upload-buffer binding with the second view offset fetches a degenerate triangle.
+    {{4, 4, 4, 4, 4, 4}, {4, 0.625f, 0.125f, 4, 4, 4},
+     {4, 0.625f, -0.625f, 4, 4, 4}, {4, -0.125f, -0.625f, 4, 4, 4}},
+};
+constexpr auto second_view_offset = offsetof(VertexData, second_view_guard);
+constexpr auto second_upload_offset = offsetof(VertexData, second);
 
 std::array<FLOAT, 4> unorm(Color color) {
     return {color[0] / 255.0f, color[1] / 255.0f, color[2] / 255.0f, color[3] / 255.0f};
@@ -123,12 +146,15 @@ bool create_proxy_device(const vktest::Device& vk, const VkPhysicalDevicePropert
     return true;
 }
 
-bool render(ID3D12Device* device, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECODE ps, bool xbox_abi, Frames& pixels) {
+bool render(ID3D12Device* device, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECODE ps, bool xbox_abi,
+            bool use_vertex_buffer, Frames& pixels) {
     D3D12_ROOT_PARAMETER parameter{};
     parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     parameter.Constants = {0, 0, 4};
     parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    const D3D12_ROOT_SIGNATURE_DESC root_desc{1, &parameter, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    const auto flags = use_vertex_buffer ? D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+                                         : D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    const D3D12_ROOT_SIGNATURE_DESC root_desc{1, &parameter, 0, nullptr, flags};
     ComPtr<ID3DBlob> root_blob;
     CHECK_HR(D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &root_blob, nullptr));
     ComPtr<ID3D12RootSignature> root;
@@ -139,6 +165,10 @@ bool render(ID3D12Device* device, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECOD
     pso_desc.pRootSignature = root.Get();
     pso_desc.VS = vs;
     pso_desc.PS = ps;
+    const D3D12_INPUT_ELEMENT_DESC position{
+        "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, sizeof(float), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0,
+    };
+    if (use_vertex_buffer) pso_desc.InputLayout = {&position, 1};
     pso_desc.BlendState.RenderTarget[0] = {
         FALSE, FALSE, D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
         D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD, D3D12_LOGIC_OP_NOOP,
@@ -209,6 +239,33 @@ bool render(ID3D12Device* device, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECOD
         CHECK_HR(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
             D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)));
 
+    ComPtr<ID3D12Resource> upload_vertices, default_vertices;
+    std::array<D3D12_VERTEX_BUFFER_VIEW, 2> vertex_views{};
+    if (use_vertex_buffer) {
+        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        buffer.Width = sizeof(vertices);
+        CHECK_HR(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload_vertices)));
+        void* mapped = nullptr;
+        const D3D12_RANGE no_reads{}, writes{0, sizeof(vertices)};
+        CHECK_HR(upload_vertices->Map(0, &no_reads, &mapped));
+        CHECK(mapped);
+        std::memcpy(mapped, &vertices, sizeof(vertices));
+        upload_vertices->Unmap(0, &writes);
+
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        buffer.Width = second_view_offset + sizeof(vertices.second);
+        CHECK_HR(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&default_vertices)));
+        const auto upload_address = upload_vertices->GetGPUVirtualAddress();
+        const auto default_address = default_vertices->GetGPUVirtualAddress();
+        CHECK(upload_address && default_address && upload_address != default_address);
+        vertex_views = {{
+            {upload_address + offsetof(VertexData, first), sizeof(vertices.first), sizeof(vertices.first[0])},
+            {default_address + second_view_offset, sizeof(vertices.second), sizeof(vertices.second[0])},
+        }};
+    }
+
     const D3D12_COMMAND_QUEUE_DESC queue_desc{};
     ComPtr<ID3D12CommandQueue> queue;
     CHECK_HR(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue)));
@@ -225,6 +282,16 @@ bool render(ID3D12Device* device, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECOD
     } event;
     CHECK(event.handle);
 
+    if (use_vertex_buffer) {
+        list->CopyBufferRegion(default_vertices.Get(), second_view_offset, upload_vertices.Get(),
+                               second_upload_offset, sizeof(vertices.second));
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition = {default_vertices.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                              D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER};
+        list->ResourceBarrier(1, &barrier);
+    }
+
     const D3D12_VIEWPORT viewport{0, 0, static_cast<FLOAT>(width), static_cast<FLOAT>(height), 0, 1};
     const D3D12_RECT scissor{0, 0, width, height};
     const auto clear = unorm(background);
@@ -236,9 +303,11 @@ bool render(ID3D12Device* device, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECOD
         list->RSSetScissorRects(1, &scissor);
         list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     };
-    const auto draw_and_copy = [&](ID3D12Resource* readback) {
+    const auto draw_and_copy = [&](std::size_t frame) {
+        const bool second_view = frame % 2 == 1;
+        if (use_vertex_buffer) list->IASetVertexBuffers(0, 1, &vertex_views[second_view]);
         list->ClearRenderTargetView(rtv, clear.data(), 0, nullptr);
-        list->DrawInstanced(3, 1, 0, 0);
+        list->DrawInstanced(3, 1, use_vertex_buffer && second_view ? 1 : 0, 0);
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         barrier.Transition = {target.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -247,7 +316,7 @@ bool render(ID3D12Device* device, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECOD
         D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
         src.pResource = target.Get();
         src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        dst.pResource = readback;
+        dst.pResource = readbacks[frame].Get();
         dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
         dst.PlacedFootprint = footprint;
         list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
@@ -267,11 +336,11 @@ bool render(ID3D12Device* device, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECOD
     bind();
     const auto first = root_values(colors[0]);
     list->SetGraphicsRoot32BitConstants(0, 4, first.data(), 0);
-    draw_and_copy(readbacks[0].Get());
+    draw_and_copy(0);
     const auto second = root_values(colors[1]);
     list->SetGraphicsRoot32BitConstant(0, second[0], 0);
     list->SetGraphicsRoot32BitConstants(0, 3, second.data() + 1, 1);
-    draw_and_copy(readbacks[1].Get());
+    draw_and_copy(1);
     CHECK(submit(1));
 
     CHECK_HR(allocator->Reset());
@@ -280,11 +349,11 @@ bool render(ID3D12Device* device, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECOD
     const auto third = root_values(colors[2]);
     for (UINT component = 0; component < third.size(); ++component)
         list->SetGraphicsRoot32BitConstant(0, third[component], component);
-    draw_and_copy(readbacks[2].Get());
+    draw_and_copy(2);
     const auto fourth = root_values(colors[3]);
     // A partial update keeps the first component from the preceding draw in this recording.
     list->SetGraphicsRoot32BitConstants(0, 3, fourth.data() + 1, 1);
-    draw_and_copy(readbacks[3].Get());
+    draw_and_copy(3);
     CHECK(submit(2));
 
     const D3D12_RANGE range{0, static_cast<SIZE_T>(total)}, no_writes{};
@@ -308,19 +377,23 @@ void print_color(FILE* stream, Color color) {
                  unsigned(color[2]), unsigned(color[3]));
 }
 
-bool check_pixels(const char* backend, const Frames& frames) {
+bool check_pixels(const char* backend, const Frames& frames, bool use_vertex_buffer) {
     bool ok = true;
     for (std::size_t frame = 0; frame < frames.size(); ++frame) {
         const auto& image = frames[frame];
+        const bool second_geometry = use_vertex_buffer && frame % 2 == 1;
         UINT foreground = 0, exterior = 0, mismatches = 0;
         for (UINT y = 0; y < height; ++y) {
             for (UINT x = 0; x < width; ++x) {
                 const Color actual = image[y * width + x];
                 foreground += actual == colors[frame];
                 exterior += actual == background;
-                // Pixel centers are (x+0.5,y+0.5). The diagonal centers on x+y==63 are compared to native below.
-                const bool diagonal = x >= 16 && y >= 16 && x + y == 63;
-                const Color expected = x >= 16 && y >= 16 && x + y < 63 ? colors[frame] : background;
+                // Screen vertices are (16,16), (48,16), (16,48) or (52,28), (52,52), (28,52).
+                // Pixel centers on the diagonal are compared byte for byte against native D3D12.
+                const bool within_axes = second_geometry ? x < 52 && y < 52 : x >= 16 && y >= 16;
+                const bool diagonal = within_axes && x + y == (second_geometry ? 79u : 63u);
+                const bool interior = within_axes && (second_geometry ? x + y > 79 : x + y < 63);
+                const Color expected = interior ? colors[frame] : background;
                 if (actual == expected || (diagonal && actual == colors[frame])) continue;
                 if (mismatches++ == 0) {
                     std::fprintf(stderr, "%s draw %zu first unexpected pixel (%u,%u): ", backend, frame + 1, x, y);
@@ -341,8 +414,24 @@ bool check_pixels(const char* backend, const Frames& frames) {
     return ok;
 }
 
+bool compare_frame(const std::vector<Color>& actual, const std::vector<Color>& expected,
+                   std::size_t frame, const char* reference) {
+    CHECK(actual.size() == expected.size());
+    const auto [actual_pixel, expected_pixel] = std::mismatch(actual.begin(), actual.end(), expected.begin());
+    if (actual_pixel == actual.end()) return true;
+    const auto pixel = static_cast<std::size_t>(actual_pixel - actual.begin());
+    std::fprintf(stderr, "Draw %zu differs from %s at (%zu,%zu): ", frame + 1, reference,
+                 pixel % width, pixel / width);
+    print_color(stderr, *actual_pixel);
+    std::fputs(" vs ", stderr);
+    print_color(stderr, *expected_pixel);
+    std::fputc('\n', stderr);
+    return false;
+}
+
 bool run_test(const vktest::Device& vk, const VkPhysicalDeviceProperties2& properties,
-              const VkPhysicalDeviceIDProperties& id, const wchar_t* vs_path, const wchar_t* ps_path) {
+              const VkPhysicalDeviceIDProperties& id, const wchar_t* vs_path, const wchar_t* ps_path,
+              bool use_vertex_buffer) {
     std::vector<std::uint32_t> vs_words, ps_words;
     CHECK(read_words(vs_path, vs_words) && read_words(ps_path, ps_words));
     const auto vs_blob = rt::d3d12::translated_shader_blob(vs_words, VK_SHADER_STAGE_VERTEX_BIT);
@@ -352,43 +441,47 @@ bool run_test(const vktest::Device& vk, const VkPhysicalDeviceProperties2& prope
     ComPtr<ID3D12Device> native;
     CHECK(create_native_device(id, native));
     ComPtr<ID3DBlob> native_vs, native_ps;
-    CHECK(compile_hlsl("vs_main", "vs_5_0", native_vs) && compile_hlsl("ps_main", "ps_5_0", native_ps));
+    CHECK(compile_hlsl(use_vertex_buffer ? "vs_vertex_buffer" : "vs_main", "vs_5_0", native_vs));
+    CHECK(compile_hlsl("ps_main", "ps_5_0", native_ps));
+    const D3D12_SHADER_BYTECODE native_ps_code{native_ps->GetBufferPointer(), native_ps->GetBufferSize()};
     Frames reference;
     CHECK(render(native.Get(), {native_vs->GetBufferPointer(), native_vs->GetBufferSize()},
-                               {native_ps->GetBufferPointer(), native_ps->GetBufferSize()}, false, reference));
-    CHECK(check_pixels("D3D12", reference));
+                               native_ps_code, false, use_vertex_buffer, reference));
+    CHECK(check_pixels("D3D12", reference, use_vertex_buffer));
+    if (use_vertex_buffer) {
+        ComPtr<ID3DBlob> vertex_id_vs;
+        CHECK(compile_hlsl("vs_main", "vs_5_0", vertex_id_vs));
+        Frames vertex_id_reference;
+        CHECK(render(native.Get(), {vertex_id_vs->GetBufferPointer(), vertex_id_vs->GetBufferSize()},
+                                   native_ps_code, false, false, vertex_id_reference));
+        for (std::size_t frame = 0; frame < reference.size(); frame += 2)
+            CHECK(compare_frame(reference[frame], vertex_id_reference[frame], frame, "native D3D12 SV_VertexID"));
+        std::puts("First vertex buffer geometry matches the native D3D12 SV_VertexID triangle byte for byte");
+    }
 
     ComPtr<ID3D12Device> proxy;
     CHECK(create_proxy_device(vk, properties.properties, proxy));
     Frames translated;
     std::puts("Drawing on the Vulkan-backed Xbox D3D12 proxy");
     CHECK(render(proxy.Get(), {vs_blob.data(), vs_blob.size() * sizeof(std::uint32_t)},
-                              {ps_blob.data(), ps_blob.size() * sizeof(std::uint32_t)}, true, translated));
-    CHECK(check_pixels("Vulkan", translated));
+                              {ps_blob.data(), ps_blob.size() * sizeof(std::uint32_t)},
+                              true, use_vertex_buffer, translated));
+    CHECK(check_pixels("Vulkan", translated, use_vertex_buffer));
     proxy.Reset();
     CHECK(vk.validation_errors() == 0);
 
     bool match = true;
-    for (std::size_t frame = 0; frame < reference.size(); ++frame) {
-        const auto [actual, expected] = std::mismatch(translated[frame].begin(), translated[frame].end(),
-                                                       reference[frame].begin());
-        if (actual == translated[frame].end()) continue;
-        const auto pixel = static_cast<std::size_t>(actual - translated[frame].begin());
-        std::fprintf(stderr, "Draw %zu differs from native D3D12 at (%zu,%zu): ", frame + 1, pixel % width, pixel / width);
-        print_color(stderr, *actual);
-        std::fputs(" vs ", stderr);
-        print_color(stderr, *expected);
-        std::fputc('\n', stderr);
-        match = false;
-    }
+    for (std::size_t frame = 0; frame < reference.size(); ++frame)
+        match &= compare_frame(translated[frame], reference[frame], frame, "native D3D12");
     if (match) std::printf("All %zu RGBA8 pixels match native D3D12 byte for byte\n", colors.size() * width * height);
     return match;
 }
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 3) {
-        std::fputs("usage: d3d12_triangle_test <translated VS.spv> <translated PS.spv>\n", stderr);
+    const bool use_vertex_buffer = argc == 4 && std::wcscmp(argv[3], L"--vertex-buffer") == 0;
+    if (argc != 3 && !use_vertex_buffer) {
+        std::fputs("usage: d3d12_triangle_test <translated VS.spv> <translated PS.spv> [--vertex-buffer]\n", stderr);
         return 1;
     }
     vktest::Device vk;
@@ -408,5 +501,5 @@ int wmain(int argc, wchar_t** argv) {
         std::puts("skip: bindless descriptor features and 144 push-constant bytes are required");
         return 77;
     }
-    return run_test(vk, properties, id, argv[1], argv[2]) ? 0 : 1;
+    return run_test(vk, properties, id, argv[1], argv[2], use_vertex_buffer) ? 0 : 1;
 }

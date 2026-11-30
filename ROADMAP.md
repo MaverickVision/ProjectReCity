@@ -46,7 +46,7 @@ game executable.
 | Device objects | queues, command lists, fences, descriptor heaps, committed and reserved resources, RTV/DSV, texture views, samplers, query heaps | ✅ on one GPU |
 | Commands | barriers, clears, uploads, copies (BC included), colour resolves, occlusion / timestamp / pipeline-statistics queries | ✅ on one GPU |
 | **M0** | `D3D12XboxCreateDevice`, frame events + `PresentX`, a stable clear colour for 60 frames | ⬜ no swapchain yet |
-| **M1** | root signature → `s0..s31`, one translated VS+PS, PSO, vertex buffer, draw | A vertex-ID triangle with a translated VS/PS pair and root-constant color matches native D3D12 readback on RX 5700 XT. Vertex-buffer input and game shader lookup are still open. |
+| **M1** | root signature → `s0..s31`, one translated VS+PS, PSO, vertex buffer, draw | Vertex-ID draws and draws fetching POSITION0 from slot 0 match native D3D12 on RX 5700 XT. Game shader lookup, general input layouts and the shared buffer arena remain open. |
 | **M2** | descriptor heap → bindless sampling, matching a known texture with error 0 | ⬜ |
 | **M3** | depth / MRT / render passes / frames in flight; the game's first frame | ⬜ needs the executable |
 | **M4** | compute PSOs, UAVs, indirect dispatch, copy queues, streaming | ⬜ |

@@ -633,22 +633,24 @@ if(TARGET Vulkan::Headers)
     if(triangle_mc AND RECITY_SPIRV_AS AND RECITY_SPIRV_VAL)
       set(triangle_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/root_triangle")
       set(triangle_vs "${triangle_dir}/spirv/vs_root_triangle.spv")
+      set(vertex_buffer_vs "${triangle_dir}/spirv/vs_vertex_buffer.spv")
       set(triangle_ps "${triangle_dir}/spirv/ps_root_triangle.spv")
       set(shader_dir "${CMAKE_CURRENT_SOURCE_DIR}/test/shaders")
       set(tool_dir "${CMAKE_CURRENT_SOURCE_DIR}/../tools")
       get_filename_component(as_dir "${RECITY_SPIRV_AS}" DIRECTORY)
       get_filename_component(val_dir "${RECITY_SPIRV_VAL}" DIRECTORY)
-      add_custom_command(OUTPUT "${triangle_vs}" "${triangle_ps}"
+      add_custom_command(OUTPUT "${triangle_vs}" "${triangle_ps}" "${vertex_buffer_vs}"
         COMMAND "${CMAKE_COMMAND}" -E env "LLVM_MC=${triangle_mc}" "PATH=${as_dir};${val_dir};$ENV{PATH}"
                 "$<TARGET_FILE:Python3::Interpreter>" -I "${shader_dir}/build.py" "${triangle_dir}"
-                vs_root_triangle ps_root_triangle
-        DEPENDS "${shader_dir}/vs_root_triangle.asm" "${shader_dir}/ps_root_triangle.asm"
+                vs_root_triangle ps_root_triangle vs_vertex_buffer
+        DEPENDS "${shader_dir}/vs_root_triangle.asm" "${shader_dir}/ps_root_triangle.asm" "${shader_dir}/vs_vertex_buffer.asm"
                 "${shader_dir}/build.py" "${shader_dir}/compute_fixture.py" "${tool_dir}/mc_command.py"
                 "${tool_dir}/rdna2spirv.py" "${tool_dir}/shader_ir.py" "${tool_dir}/spirv_stubs.py"
         COMMENT "Translating and validating root-constant triangle shaders" VERBATIM)
-      target_sources(d3d12_triangle_test PRIVATE "${triangle_vs}" "${triangle_ps}")
+      target_sources(d3d12_triangle_test PRIVATE "${triangle_vs}" "${triangle_ps}" "${vertex_buffer_vs}")
       add_test(NAME d3d12_triangle COMMAND d3d12_triangle_test "${triangle_vs}" "${triangle_ps}")
-      set_tests_properties(d3d12_triangle PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+      add_test(NAME d3d12_vertex_buffer COMMAND d3d12_triangle_test "${vertex_buffer_vs}" "${triangle_ps}" --vertex-buffer)
+      set_tests_properties(d3d12_triangle d3d12_vertex_buffer PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     else()
       message(STATUS "d3d12_triangle pixel test needs llvm-mc with AMDGPU, spirv-as and spirv-val")
     endif()

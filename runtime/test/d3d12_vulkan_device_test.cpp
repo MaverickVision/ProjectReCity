@@ -2577,6 +2577,11 @@ int main() {
             EXPECT(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.p, nullptr)));
             list1->AtomicCopyBufferUINT(readback.p, 256, upload.p, 4096, 1, dependents, ranges);
             list1->AtomicCopyBufferUINT64(readback.p, 264, upload.p, 4104, 1, dependents, ranges);
+            const auto readback_va = readback->GetGPUVirtualAddress();
+            EXPECT(readback_va && readback_va != upload->GetGPUVirtualAddress());
+            EXPECT(rt_resource->GetGPUVirtualAddress() == 0);
+            const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER marker{readback_va + 280, 0xaabbccddu};
+            list2->WriteBufferImmediate(1, &marker, nullptr);
             list->DiscardResource(rt_resource.p, nullptr);
             const D3D12_DISCARD_REGION first_mip{0, nullptr, 0, 1};
             list->DiscardResource(rt_resource.p, &first_mip);
@@ -2590,6 +2595,9 @@ int main() {
             const std::uint8_t cd[4] = {0xcd, 0xcd, 0xcd, 0xcd};
             report("next to the atomic copies", 0, down + 252, cd, 4);
             report("next to the atomic copies", 1, down + 272, cd, 4);
+            report("immediate write to buffer VA + 280", 0, down + 280,
+                   reinterpret_cast<const std::uint8_t*>(&marker.Value), 4);
+            report("past the immediate write", 0, down + 284, cd, 4);
 
             // Misaligned or empty calls are refused when they are recorded.
             EXPECT(SUCCEEDED(list->Reset(allocator.p, nullptr)));
@@ -2614,10 +2622,9 @@ int main() {
             queue->ExecuteCommandLists(1, lists);
             EXPECT(rt::d3d12::last_execute_result(queue.p) == recity::ReplayResult::invalid_subresource);
 
-            // Nothing on main gives a buffer a GPU virtual address yet (GetGPUVirtualAddress, #157/#291), so an
-            // immediate write has no target: the list is refused and nothing is submitted.
+            // An aligned address outside the device's VA space must still be refused.
             EXPECT(SUCCEEDED(list->Reset(allocator.p, nullptr)));
-            const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER write{0x10000, 1};
+            const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER write{UINT64_MAX - 3, 1};
             const D3D12_WRITEBUFFERIMMEDIATE_MODE mode = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
             list2->WriteBufferImmediate(1, &write, &mode);
             EXPECT(list->Close() == S_OK);

@@ -347,6 +347,11 @@ struct ResolveSubresource {
 inline constexpr std::uint32_t texture_data_pitch_alignment = 256;
 inline constexpr std::uint32_t texture_data_placement_alignment = 512;
 
+struct VertexBufferView {
+    std::uint64_t address = 0;
+    std::uint32_t size = 0, stride = 0;
+};
+
 struct GraphicsDraw {
     TargetView target{};
     std::uintptr_t pipeline = 0, layout = 0;
@@ -355,6 +360,7 @@ struct GraphicsDraw {
     Rect scissor{};
     std::vector<std::uint32_t> constants;
     std::uint32_t vertices = 0, instances = 0, first_vertex = 0, first_instance = 0;
+    VertexBufferView vertex_buffer{};
 };
 
 struct ClearRenderTarget {

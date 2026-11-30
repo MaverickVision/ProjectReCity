@@ -80,7 +80,7 @@ VkPipelineLayout root_signature_pipeline_layout(ID3D12RootSignature* signature);
 // A host-side envelope for offline translated SPIR-V. Its words are contiguous and contain no pointers.
 std::vector<std::uint32_t> translated_shader_blob(const std::vector<std::uint32_t>& words, VkShaderStageFlagBits stage);
 bool graphics_pipeline_binding(ID3D12PipelineState* state, IUnknown* device, VkPipeline& pipeline,
-                               ID3D12RootSignature*& root);
+                               ID3D12RootSignature*& root, UINT& vertex_fetch_bytes);
 bool graphics_root_constant_range(ID3D12RootSignature* root, UINT parameter, UINT& first_word, UINT& word_count);
 
 // Tells a device from create_vulkan_device* that `outer` (the Xbox-ABI proxy that owns it) is what its children's

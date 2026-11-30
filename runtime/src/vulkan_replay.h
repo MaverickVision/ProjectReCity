@@ -629,6 +629,7 @@ struct ReplayFunctions {
     PFN_vkCmdSetViewport set_viewport = nullptr;
     PFN_vkCmdSetScissor set_scissor = nullptr;
     PFN_vkCmdDraw draw = nullptr;
+    PFN_vkCmdBindVertexBuffers2 bind_vertex_buffers = nullptr;
     std::array<uint32_t, 2> viewport_dimensions{};
     std::array<float, 2> viewport_bounds{};
     bool separate_depth_stencil_layouts = false;  // must match the LayoutTracker, if one is used
@@ -664,6 +665,8 @@ struct Prepared {
     std::vector<VkImageSubresourceRange> discards;  // DiscardResource: the subresources to discard
     VkBuffer write_buffer = VK_NULL_HANDLE;          // WriteBufferImmediate: where the address lands
     VkDeviceSize write_offset = 0;
+    VkBuffer vertex_buffer = VK_NULL_HANDLE;
+    VkDeviceSize vertex_offset = 0;
     uav_clear::Element element;                      // unordered-access clears: one element of the view's format
     VkClearColorValue clear_color{};                 // ... the value that writes it into the image
     std::vector<std::array<VkDeviceSize, 2>> fills;  // ... buffer byte ranges, offset and size
@@ -1289,6 +1292,12 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                 !vk.push_constants || !vk.set_viewport || !vk.set_scissor || !vk.draw ||
                 !draw->pipeline || !draw->layout) return ReplayResult::unsupported;
             if (!bind(draw->target.resource)) return ReplayResult::unresolved_resource;
+            if (draw->vertex_buffer.address) {
+                if (!vk.buffer_at || !vk.bind_vertex_buffers) return ReplayResult::unsupported;
+                if (!vk.buffer_at(draw->vertex_buffer.address, draw->vertex_buffer.size, p.vertex_buffer, p.vertex_offset))
+                    return ReplayResult::unresolved_resource;
+                if (p.vertex_offset % 4) return ReplayResult::unsupported;
+            }
             const auto& v = draw->viewport;
             if (v[2] && v[3] &&
                 (double(v[2]) > vk.viewport_dimensions[0] || double(v[3]) > vk.viewport_dimensions[1] ||
@@ -1617,6 +1626,11 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                 const auto& v = draw->viewport;
                 const VkViewport viewport{v[0], v[1] + v[3], v[2], -v[3], v[4], v[5]};
                 vk.set_viewport(command_buffer, 0, 1, &viewport);
+                if (p.vertex_buffer) {
+                    const VkDeviceSize stride = draw->vertex_buffer.stride;
+                    const VkDeviceSize size = draw->vertex_buffer.size;
+                    vk.bind_vertex_buffers(command_buffer, 0, 1, &p.vertex_buffer, &p.vertex_offset, &size, &stride);
+                }
                 vk.set_scissor(command_buffer, 0, 1, &p.rects.front().rect);
                 if (!draw->constants.empty())
                     vk.push_constants(command_buffer, reinterpret_cast<VkPipelineLayout>(draw->layout),

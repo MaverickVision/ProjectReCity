@@ -28,7 +28,8 @@ struct VulkanDeviceFunctions {
     X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkCreateSemaphore)     \
     X(vkDestroySemaphore) X(vkGetSemaphoreCounterValue) X(vkWaitSemaphores) X(vkSignalSemaphore)               \
     X(vkCreateImageView) X(vkDestroyImageView) X(vkCmdPipelineBarrier) X(vkCmdPipelineBarrier2)                \
-    X(vkCmdBindPipeline) X(vkCmdPushConstants) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdDraw)              \
+    X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers2) X(vkCmdPushConstants) X(vkCmdSetViewport) X(vkCmdSetScissor) \
+    X(vkCmdDraw)                                                                                              \
     X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdBeginRendering) X(vkCmdEndRendering)         \
     X(vkCmdClearAttachments) X(vkDeviceWaitIdle) X(vkCreateImage) X(vkDestroyImage)                         \
     X(vkGetImageMemoryRequirements) X(vkBindImageMemory) X(vkCreateBuffer) X(vkDestroyBuffer)                  \
@@ -75,6 +76,7 @@ public:
         replay_.clear_depth_stencil_image = vk.vkCmdClearDepthStencilImage;
         replay_.pipeline_barrier2 = vk.vkCmdPipelineBarrier2;
         replay_.bind_pipeline = vk.vkCmdBindPipeline;
+        replay_.bind_vertex_buffers = vk.vkCmdBindVertexBuffers2;
         replay_.push_constants = vk.vkCmdPushConstants;
         replay_.set_viewport = vk.vkCmdSetViewport;
         replay_.set_scissor = vk.vkCmdSetScissor;

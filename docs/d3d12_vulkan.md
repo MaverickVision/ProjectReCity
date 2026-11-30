@@ -419,16 +419,24 @@ without the bindless set or enough push-constant space are refused.
 
 For the first graphics draw, the host can pass a validated, offline-translated VS/PS pair via
 `translated_shader_blob`. A direct command list snapshots the PSO, bound RTV, viewport, scissor and packed
-root constants on each `DrawInstanced`. The supported path uses vertex IDs, one single-sample RGBA8 UNORM
+root constants on each `DrawInstanced`. The supported path uses vertex IDs or one POSITION0 input, one single-sample RGBA8 UNORM
 target and a triangle list with solid fill, no culling, blending or depth. In `d3d12_triangle`, four draws
 update a pixel shader's color through both D3D12 root-constant setters. All 64 × 64 pixels of each draw,
 including the diagonal edge, are checked against equivalent native D3D12 on the same adapter. The fixture
 shaders are handwritten RDNA2 assembled with llvm-mc and translated with rdna2spirv.py.
 
+`d3d12_vertex_buffer` instead supplies vertex positions from slot 0 as `R32G32_FLOAT`. The translated VS
+declares a float vector at location 0 and consumes the fetched (x, y, 0, 1). The host must pair this test
+layout with a translated shader whose D3D input signature assigns POSITION0 to register 0. The current
+SPIR-V envelope carries the location and type through the shader; guest semantic-name lookup is still open.
+Each draw snapshots the address, size and stride from `IASetVertexBuffers`. Replay resolves the view on the
+owning device and binds its stride with `vkCmdBindVertexBuffers2`. The test switches between an upload buffer
+and a copied default-heap buffer on the same PSO. It compares both shapes to native D3D12 on the same adapter.
+
 Known gaps: buffer and constant-buffer views (UAV clears read the descriptor bytes, so they do not wait on view
-creation), root descriptors and tables, static samplers, guest shader-to-SPIR-V lookup, vertex-buffer input,
+creation), root descriptors and tables, static samplers, guest shader-to-SPIR-V lookup, multi-attribute input layouts,
 indexed draws, graphics state beyond the subset above, typeless volume RTVs,
-placed resources, `GetGPUVirtualAddress` (the shared buffer arena), depth-stencil resolves,
+placed resources, the shared buffer arena for shader-addressed loads, depth-stencil resolves,
 1D textures and the swapchain;
 default-heap buffers are not zero-filled yet; a fence cannot be signalled to a lower value (Vulkan timelines only
 increase; such a signal is reported and dropped); the GCL8
@@ -462,8 +470,8 @@ and any validation error fails them.
   be refused (an address past a binding or in none, no `vkCmdUpdateBuffer`, a copy or dependent range past its
   buffer, an unknown dependent resource, a subresource the resource does not have, and an explicit discard count of
   `UINT_MAX`, which is a range and not the whole resource).
-- `d3d12_vulkan_device_test` also runs both atomic copies and the discards through COM, and checks that
-  `WriteBufferImmediate` is refused at execution while no buffer has a GPU virtual address on `main`.
+- `d3d12_vulkan_device_test` also runs both atomic copies and the discards through COM. It checks the bytes
+  written at a live buffer address plus an offset, and refusal of an unassigned address.
 - `vk_bindless_test` (run by `runtime/test/shaders/check.py` and `scripts/run_gpu_tests.py`): the translator's
   own lookup against the table and the set. `ps_tex.asm`, a hand-written RDNA2 pixel shader built by `build.py`,
   loads a T# and an S# from a descriptor table and samples. The test draws the gradient with the T# at the fourth
@@ -1078,9 +1086,9 @@ The trace will enumerate them.
   Partial resolve regions need a shader or a region copy.
 - `WriteBufferImmediate` (D3D-26) → `vkCmdUpdateBuffer` of 4 bytes. The address is resolved when the list is
   executed, through `ReplayFunctions::buffer_at`: the buffer whose `ResourceBinding::va` range holds it, at
-  `buffer_offset + (address - va)`. These are the same fields and lookup as #291's arena, and the device fills
-  `va` once `GetGPUVirtualAddress` lands (#157/#291); until then, a list with an immediate write is refused as
-  `unresolved_resource`. `DEFAULT` adds no barrier: it is ordered like any copy, by the application's barriers.
+  `buffer_offset + (address - va)`. A committed buffer has a unique 64 KiB-aligned virtual address returned
+  by `GetGPUVirtualAddress`. CPU-side replay resolves it to the buffer and offset. A range outside a live
+  buffer returns `unresolved_resource`. `DEFAULT` adds no barrier and is ordered by the application's barriers.
   `MARKER_OUT` waits for every earlier command to finish and sees its writes (`ALL_COMMANDS`/`MEMORY_WRITE` →
   `TRANSFER`/`TRANSFER_WRITE`). `MARKER_IN` only needs earlier commands to have started. Vulkan cannot express
   that, because `TOP_OF_PIPE` in a first synchronisation scope is no stage at all, so it gets an execution-only
