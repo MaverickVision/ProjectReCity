@@ -73,6 +73,9 @@ HRESULT create_vulkan_device(const VulkanDeviceInfo& info, REFIID riid, void** o
 // GPU with the features above. RECITY_VK_VALIDATION=1 enables VK_LAYER_KHRONOS_validation.
 HRESULT create_vulkan_device_standalone(REFIID riid, void** out);
 
+// Borrow the Vulkan layout while the ReCity root-signature object is alive.
+VkPipelineLayout root_signature_pipeline_layout(ID3D12RootSignature* signature);
+
 // Tells a device from create_vulkan_device* that `outer` (the Xbox-ABI proxy that owns it) is what its children's
 // GetDevice must return. No reference is taken: the outer object owns the device.
 void set_device_outer(ID3D12Device* device, IUnknown* outer);

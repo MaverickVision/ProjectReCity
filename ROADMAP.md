@@ -46,7 +46,7 @@ game executable.
 | Device objects | queues, command lists, fences, descriptor heaps, committed and reserved resources, RTV/DSV, texture views, samplers, query heaps | ✅ on one GPU |
 | Commands | barriers, clears, uploads, copies (BC included), colour resolves, occlusion / timestamp / pipeline-statistics queries | ✅ on one GPU |
 | **M0** | `D3D12XboxCreateDevice`, frame events + `PresentX`, a stable clear colour for 60 frames | ⬜ no swapchain yet |
-| **M1** | root signature → `s0..s31`, one translated VS+PS, PSO, vertex buffer, draw | ⬜ no root signatures, pipelines or draws yet |
+| **M1** | root signature → `s0..s31`, one translated VS+PS, PSO, vertex buffer, draw | In progress. The Vulkan device creates layouts for constants-only graphics root signatures. Root argument binding, graphics PSOs and draws are still open. |
 | **M2** | descriptor heap → bindless sampling, matching a known texture with error 0 | ⬜ |
 | **M3** | depth / MRT / render passes / frames in flight; the game's first frame | ⬜ needs the executable |
 | **M4** | compute PSOs, UAVs, indirect dispatch, copy queues, streaming | ⬜ |

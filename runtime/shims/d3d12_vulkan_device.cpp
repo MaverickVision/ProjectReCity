@@ -1,9 +1,9 @@
 // A Vulkan-backed ID3D12Device (PC ABI) for the Xbox-ABI device proxy (d3d12_xs_device.cpp) to forward to.
 // Implemented: queues, allocators, command lists, fences, descriptor heaps, render-target and depth-stencil views,
 // committed buffers and textures (2D, multisampled 2D, 3D) and their 1/2/3 variants, allocation info, CPU
-// texture copies (WriteToSubresource/ReadFromSubresource), query heaps, a few feature queries. Everything else is a
-// generated stub that reports itself once. See docs/d3d12_vulkan.md section 4.1/4.2 for what each answer means and
-// what is still open.
+// texture copies (WriteToSubresource/ReadFromSubresource), query heaps, constants-only graphics root signatures
+// and some feature queries. Everything else is a generated stub that reports itself once. See sections 4.1/4.2
+// of docs/d3d12_vulkan.md for what each answer means and what is still open.
 #include "d3d12_com.h"
 
 #include "d3d12_stubs.h"  // generated
@@ -11,6 +11,7 @@
 #include "d3d12_trace.h"
 #include "d3d12_xs_device.h"
 #include "../src/gfx10_descriptors.h"
+#include "../src/root_signature.h"
 #include "../src/vulkan_bindless.h"
 #include "../src/vulkan_memory.h"
 #include "../src/resource_tiling.h"
@@ -22,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <set>
 #include <string>
 #include <vector>
@@ -1280,6 +1282,49 @@ struct OwnedRuntime {
     VkInstance instance = VK_NULL_HANDLE;
 };
 
+// The translator reads s0..s31 plus two 64-bit base addresses.
+constexpr uint32_t kGraphicsPushConstantBytes = 144;
+
+class RootSignature final
+    : public Child<RootSignature, ID3D12RootSignatureStubs, ID3D12Object, ID3D12DeviceChild,
+                   ID3D12RootSignature> {
+public:
+    static constexpr GUID kTag{0x4f763c71, 0xce3e, 0x4609, {0x96, 0x1a, 0xbc, 0xd7, 0xab, 0x82, 0xc2, 0xf1}};
+
+    RootSignature(DeviceState& device, rootsig::RootSignature signature, rootsig::PackResult packing)
+        : device_(device), signature_(std::move(signature)), packing_(std::move(packing)) {}
+
+    ~RootSignature() override {
+        if (layout_) device_.context->vk.vkDestroyPipelineLayout(device_.info.device, layout_, nullptr);
+    }
+
+    HRESULT create() {
+        const VkDescriptorSetLayout set = device_.bindless->layout();
+        const VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                                       kGraphicsPushConstantBytes};
+        VkPipelineLayoutCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        info.setLayoutCount = 1;
+        info.pSetLayouts = &set;
+        info.pushConstantRangeCount = 1;
+        info.pPushConstantRanges = &push;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        const VkResult result = device_.context->vk.vkCreatePipelineLayout(device_.info.device, &info, nullptr,
+                                                                           &layout);
+        if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY) return E_OUTOFMEMORY;
+        if (result != VK_SUCCESS) return E_FAIL;
+        layout_ = layout;
+        return S_OK;
+    }
+
+    VkPipelineLayout layout() const { return layout_; }
+
+private:
+    DeviceState& device_;
+    rootsig::RootSignature signature_;
+    rootsig::PackResult packing_;
+    VkPipelineLayout layout_ = VK_NULL_HANDLE;
+};
+
 class Device final
     : public Object<Device, ID3D12Device11Stubs, ID3D12Object, ID3D12Device, ID3D12Device1, ID3D12Device2,
                     ID3D12Device3, ID3D12Device4, ID3D12Device5, ID3D12Device6, ID3D12Device7, ID3D12Device8,
@@ -1325,7 +1370,7 @@ public:
         device_properties(info.physical, &properties);
         if (state_.info.max_push_constants_size == 0) {
             state_.info.max_push_constants_size = properties.limits.maxPushConstantsSize;
-            state_.info.push_constants_need_fallback = (state_.info.max_push_constants_size < 144);
+            state_.info.push_constants_need_fallback = (state_.info.max_push_constants_size < kGraphicsPushConstantBytes);
         }
 
         state_.context = std::make_unique<recity::VulkanContext>(get_device, info.device,
@@ -1498,6 +1543,58 @@ public:
     HRESULT STDMETHODCALLTYPE CreateFence(UINT64 initial, D3D12_FENCE_FLAGS flags, REFIID riid, void** out) override {
         constexpr auto method = "ID3D12Device::CreateFence";
         return d3d12_trace::result(method, create_fence(*state_.context, initial, flags, riid, out, identity()));
+    }
+
+    HRESULT STDMETHODCALLTYPE CreateRootSignature(UINT node, const void* blob, SIZE_T size, REFIID riid,
+                                                 void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (node > 1 || !blob || size < 4 || std::memcmp(blob, "DXBC", 4) != 0) return E_INVALIDARG;
+
+        try {
+            auto decoded = rootsig::parse_rts0(static_cast<const uint8_t*>(blob), size);
+            if (!decoded.ok) return E_INVALIDARG;
+            const auto& signature = decoded.sig;
+            if (signature.version == rootsig::Version::V1_2 || !signature.static_samplers.empty() ||
+                (signature.flags & ~uint32_t{D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT}) != 0)
+                return E_NOTIMPL;
+            uint32_t constant_count = 0;
+            for (size_t i = 0; i < signature.params.size(); ++i) {
+                const auto& parameter = signature.params[i];
+                if (parameter.type != rootsig::ParamType::Constants) return E_NOTIMPL;
+                if (!parameter.num_values || parameter.num_values > rootsig::kMaxD3d12Cost - constant_count)
+                    return E_INVALIDARG;
+                constant_count += parameter.num_values;
+                using Visibility = rootsig::Visibility;
+                if (parameter.visibility != Visibility::All && parameter.visibility != Visibility::Vertex &&
+                    parameter.visibility != Visibility::Pixel)
+                    return E_NOTIMPL;
+                for (size_t j = 0; j < i; ++j) {
+                    const auto& earlier = signature.params[j];
+                    if (earlier.shader_register == parameter.shader_register &&
+                        earlier.register_space == parameter.register_space &&
+                        (earlier.visibility == parameter.visibility || earlier.visibility == Visibility::All ||
+                         parameter.visibility == Visibility::All))
+                        return E_INVALIDARG;
+                }
+            }
+            auto packing = rootsig::pack(signature);
+            if (!packing.ok) return E_NOTIMPL;
+            if (!state_.bindless || state_.info.max_push_constants_size < kGraphicsPushConstantBytes ||
+                !state_.context->vk.vkCreatePipelineLayout || !state_.context->vk.vkDestroyPipelineLayout)
+                return E_NOTIMPL;
+
+            auto* object = new RootSignature(state_, std::move(decoded.sig), std::move(packing));
+            object->attach_device(identity());
+            const HRESULT result = object->create();
+            if (FAILED(result)) {
+                object->Release();
+                return result;
+            }
+            return hand_out(object, riid, out);
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
     }
 
     HRESULT STDMETHODCALLTYPE CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC* desc, REFIID riid,
@@ -2872,6 +2969,16 @@ VkDescriptorSetLayout bindless_set_layout(ID3D12Device* device) {
     return set ? set->layout() : VK_NULL_HANDLE;
 }
 
+VkPipelineLayout root_signature_pipeline_layout(ID3D12RootSignature* signature) {
+    if (!signature) return VK_NULL_HANDLE;
+    void* implementation = nullptr;
+    if (FAILED(signature->QueryInterface(RootSignature::kTag, &implementation))) return VK_NULL_HANDLE;
+    auto* root = static_cast<RootSignature*>(implementation);
+    const VkPipelineLayout layout = root->layout();
+    root->Release();
+    return layout;
+}
+
 // Creates its own Vulkan 1.3 instance and device. RECITY_VK_VALIDATION=1 adds VK_LAYER_KHRONOS_validation.
 HRESULT create_vulkan_device_standalone(REFIID riid, void** out) {
     if (!out) return E_POINTER;
@@ -3083,7 +3190,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out) {
     reinterpret_cast<PFN_vkGetDeviceQueue>(vkGetDeviceProcAddr(owned.device, "vkGetDeviceQueue"))(
         owned.device, info.queue_family, 0, &info.queue);
     info.max_push_constants_size = chosen.limits.maxPushConstantsSize;
-    info.push_constants_need_fallback = (info.max_push_constants_size < 144);
+    info.push_constants_need_fallback = (info.max_push_constants_size < kGraphicsPushConstantBytes);
     std::fprintf(stderr, "[rt] d3d12: Vulkan device: %s (maxPushConstantsSize: %u bytes)\n", chosen.deviceName,
                  chosen.limits.maxPushConstantsSize);
     if (info.push_constants_need_fallback) {

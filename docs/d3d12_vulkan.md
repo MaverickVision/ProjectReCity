@@ -3,7 +3,7 @@
 **Status: in progress. A Vulkan-backed `ID3D12Device` (queues, allocators, command lists, fences, descriptor heaps,
 render-target and depth views, texture views and samplers, committed and reserved buffers, 2D textures and 3D texture transfers and color clears, and query heaps)
 runs behind the Xbox-ABI device proxy (section 3.2). `D3D12XboxCreateDevice` uses it when `RECITY_D3D12=vulkan` is
-set and the host PC device otherwise. Buffer views, root signatures, PSOs, draws and the swapchain are not
+set and the host PC device otherwise. Buffer views, PSOs, draws and the swapchain are not
 implemented.** This is the plan for replacing the console's
 `d3d12_xs.dll` with an implementation that records D3D12 commands and replays them on Vulkan, while producing
 exactly the shader-visible contract that `tools/rdna2spirv.py` already emits against (see
@@ -411,8 +411,14 @@ A typed 3D color target supports default and explicit RTVs. The default covers m
 `WSize` select the depth slices in an explicit view's mip. `d3d12_clear_test --volume` checks full and
 rectangular clears of overlapping slice ranges against both Windows WARP and expected RGBA bytes.
 
+The Vulkan device creates root signatures for serialized DXBC 1.0/1.1 signatures with up to 32 dwords of
+root constants visible to all stages, VS, or PS, and with no flags except optional input-assembler input
+layout. It retains the parsed signature and packed SGPR map and owns a Vulkan pipeline layout with bindless
+set 0 and the translator's 144-byte VS/PS push-constant range. Signatures that need spill storage and devices
+without the bindless set or enough push-constant space are refused.
+
 Known gaps: buffer and constant-buffer views (UAV clears read the descriptor bytes, so they do not wait on view
-creation), root signatures, PSOs, draws, typeless volume RTVs,
+creation), root descriptors and tables, static samplers, PSOs, draws, typeless volume RTVs,
 placed resources, `GetGPUVirtualAddress` (the shared buffer arena), depth-stencil resolves,
 1D textures and the swapchain;
 default-heap buffers are not zero-filled yet; a fence cannot be signalled to a lower value (Vulkan timelines only

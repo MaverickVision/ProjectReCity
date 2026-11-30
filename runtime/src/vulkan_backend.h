@@ -36,7 +36,7 @@ struct VulkanDeviceFunctions {
     X(vkCmdResolveImage) X(vkCmdFillBuffer) X(vkCmdUpdateBuffer) X(vkCreateSampler) X(vkDestroySampler)     \
     X(vkCmdBeginConditionalRenderingEXT) X(vkCmdEndConditionalRenderingEXT) X(vkCreateQueryPool)            \
     X(vkDestroyQueryPool) X(vkCmdResetQueryPool) X(vkCmdBeginQuery) X(vkCmdEndQuery) X(vkCmdWriteTimestamp) \
-    X(vkCmdCopyQueryPoolResults)
+    X(vkCmdCopyQueryPoolResults) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout)
 #define RECITY_VK_MEMBER(name) PFN_##name name = nullptr;
     RECITY_VK_DEVICE_FUNCTIONS(RECITY_VK_MEMBER)
 #undef RECITY_VK_MEMBER
