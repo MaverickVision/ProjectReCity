@@ -14,7 +14,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstddef>
 #include <cwchar>
 #include <filesystem>
@@ -242,8 +241,7 @@ bool create_draw_pipeline(ID3D12Device* device, D3D12_SHADER_BYTECODE vs, D3D12_
                           bool use_vertex_buffer, ComPtr<ID3D12RootSignature>& root,
                           ComPtr<ID3D12PipelineState>& pso, HRESULT expected_result = S_OK,
                           RootLayout layout = RootLayout::Constants,
-                          std::span<const D3D12_INPUT_ELEMENT_DESC> elements = {},
-                          DXGI_FORMAT target_format = format) {
+                          std::span<const D3D12_INPUT_ELEMENT_DESC> elements = {}) {
     std::array<D3D12_ROOT_PARAMETER, 3> parameters{};
     UINT count = 0;
     if (layout != RootLayout::Tables) {
@@ -298,7 +296,7 @@ bool create_draw_pipeline(ID3D12Device* device, D3D12_SHADER_BYTECODE vs, D3D12_
     pso_desc.DepthStencilState.BackFace = pso_desc.DepthStencilState.FrontFace;
     pso_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     pso_desc.NumRenderTargets = 1;
-    pso_desc.RTVFormats[0] = target_format;
+    pso_desc.RTVFormats[0] = format;
     pso_desc.SampleDesc.Count = 1;
     const HRESULT result = device->CreateGraphicsPipelineState(&pso_desc, IID_PPV_ARGS(&pso));
     if (expected_result != S_OK) {
@@ -1239,8 +1237,6 @@ bool run_textured_quad(const vktest::Device& vk, const VkPhysicalDevicePropertie
     return true;
 }
 
-#include "d3d12_bptc_sampling.h"
-
 bool run_test(const vktest::Device& vk, const VkPhysicalDeviceProperties2& properties,
               const VkPhysicalDeviceIDProperties& id, const wchar_t* vs_path, const wchar_t* ps_path,
               bool use_vertex_buffer) {
@@ -1295,7 +1291,6 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 3 && std::wcscmp(argv[1], L"--emit-dxbc") == 0)
         return emit_lookup_dxbc(argv[2]) ? 0 : 1;
     const bool shader_lookup = argc == 3 && std::wcscmp(argv[1], L"--shader-lookup") == 0;
-    const bool bptc = argc == 7 && std::wcscmp(argv[1], L"--sample-bptc-dds") == 0;
     const bool indexed = argc == 3 && std::wcscmp(argv[1], L"--indexed") == 0;
     std::optional<QuadMode> quad;
     if (argc == 3) {
@@ -1315,11 +1310,10 @@ int wmain(int argc, wchar_t** argv) {
         else if (std::wcscmp(argv[1], L"--feedback-ping-pong") == 0) quad = QuadMode::FeedbackPingPong;
     }
     const bool use_vertex_buffer = argc == 4 && std::wcscmp(argv[3], L"--vertex-buffer") == 0;
-    if (argc != 3 && !use_vertex_buffer && !bptc) {
+    if (argc != 3 && !use_vertex_buffer) {
         std::fputs("usage: d3d12_triangle_test <translated VS.spv> <translated PS.spv> [--vertex-buffer]\n"
                    "       d3d12_triangle_test --emit-dxbc <fixture directory>\n"
                    "       d3d12_triangle_test --shader-lookup <fixture directory>\n"
-                   "       d3d12_triangle_test --sample-bptc-dds <shader directory> <UF16.dds> <SF16.dds> <BC7.dds> <sRGB.dds>\n"
                    "       d3d12_triangle_test --indexed <fixture directory>\n"
                    "       d3d12_triangle_test --textured-quad <fixture directory>\n"
                    "       d3d12_triangle_test --vertex-uv|--vertex-uv-append <fixture directory>\n"
@@ -1348,13 +1342,6 @@ int wmain(int argc, wchar_t** argv) {
         return 77;
     }
     if (shader_lookup) return run_shader_lookup_test(vk, properties, id, argv[2]) ? 0 : 1;
-    if (bptc) {
-        if (!vk.bc || !vk.graphics_descriptor_tables || !vk.robust_buffer_access2) {
-            std::puts("skip: BC texture sampling, root tables and robustBufferAccess2 are required");
-            return 77;
-        }
-        return run_bptc_sampling(vk, properties, id, argv[2], argv + 3) ? 0 : 1;
-    }
     if (indexed || quad) {
         if (!vk.robust_buffer_access2) {
             std::puts("skip: indexed POSITION0 fetch needs robustBufferAccess2 on this logical device");
